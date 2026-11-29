@@ -7,8 +7,10 @@
 //   - decode_image:        首页 150 DPI 渲染为 RGBA (宿主解码管线调用)
 //   - create_thumbnail:    按 maxDim 等比低分辨率快速渲染
 //   - extract_page/page_count/get_metadata: API 完整性实现 (宿主当前未接线)
-//   - 多页翻页: 宿主通用 file-format API 无翻页机制(仅调用 decode_image) →
-//     插件内实现: keybind(PageUp/PageDown) + set_display_override + 页码角标
+//   - 多页翻页(#2933): 订阅宿主导航事件(FCC_EVENT_NAVIGATE) — "切换图片"
+//     (next/prev/page/first/last_image 键位/滚轮/按钮)优先在 PDF 文档内翻页,
+//     末页/首页放行宿主切下一/上一文件; set_display_override 渲染 + 页码角标;
+//     pdf_next_page/pdf_prev_page keybind action 保留供用户自定义绑定
 // ============================================================================
 
 #include "../api/fcc_plugin_api.h"
@@ -31,10 +33,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-// GLFW3 键码 (fcc_plugin_api.h 常量表未含分页键)
-#define PDF_KEY_PAGE_UP   266
-#define PDF_KEY_PAGE_DOWN 267
 
 namespace {
 
@@ -197,6 +195,32 @@ void onKeybindPage(const char* action_id, void* /*userdata*/) {
     const int next = s_curPage + (strcmp(action_id, "pdf_next_page") == 0 ? 1 : -1);
     if (next < 0 || next >= s_pageCount) return;
     renderPageOverride(next);
+}
+
+// (#2933) 宿主导航事件(FCC_EVENT_NAVIGATE): 当前文件为多页 PDF 时
+// 优先在文档内翻页并接管导航; 末页/首页边界返回 false 放行宿主切换
+// 文件(与宿主目录循环浏览语义一致: 翻完整本接下一文件)。非 PDF/单页
+// 返回 false 零干预。主线程同步回调: 只做渲染 + set_display_override,
+// 禁止调用宿主导航 API(防递归)。
+bool onHostInputEvent(int event_type, int key, int /*x*/, int /*y*/,
+                      int /*mods*/, void* /*userdata*/) {
+    if (event_type != FCC_EVENT_NAVIGATE) return false;
+    if (s_curSource.empty() || s_pageCount <= 1) return false;
+    int target = -1;
+    switch (key) {
+        case 1: case 2:   target = s_curPage + 1;   break;  // next_image / page_down
+        case -1: case -2: target = s_curPage - 1;   break;  // prev_image / page_up
+        case 3:           target = s_pageCount - 1; break;  // last_image
+        case -3:          target = 0;               break;  // first_image
+        default:          return false;
+    }
+    if (target < 0 || target >= s_pageCount) return false;  // 边界: 放行切文件
+    if (target != s_curPage) renderPageOverride(target);
+    if (s_fccHost)
+        s_fccHost->log("[pdf] nav override: nav=%d -> page %d/%d%s", key,
+                       target + 1, s_pageCount,
+                       target == s_curPage ? " (already)" : "");
+    return true;  // 已接管(渲染异常由插件状态机处理, 不放行误切文件)
 }
 
 // 页码角标 (ui_register_draw 回调, 每帧)
@@ -372,15 +396,18 @@ bool pluginInit(const FccHostApi* host) {
                   "integration");
     }
 
-    // 多页翻页 (v5 keybind): PageDown/PageUp (左右方向键已被宿主用作文件导航)
+    // 多页翻页 (v5 keybind action 保留供用户自定义绑定; 不再默认占用
+    // PageDown/PageUp — #2927 曾与宿主 page_down_image 同键双触发(翻页+
+    // 跳10%文件并存)。翻页现经导航事件统一接管, 见下方 input_register)
     host->keybind_register_action("pdf_next_page", "PDF 下一页", "PDF",
                                   onKeybindPage, nullptr);
-    host->keybind_register_binding("pdf_next_page", FCC_INPUT_KEYBOARD,
-                                   PDF_KEY_PAGE_DOWN, 0, "PageDown");
     host->keybind_register_action("pdf_prev_page", "PDF 上一页", "PDF",
                                   onKeybindPage, nullptr);
-    host->keybind_register_binding("pdf_prev_page", FCC_INPUT_KEYBOARD,
-                                   PDF_KEY_PAGE_UP, 0, "PageUp");
+
+    // (#2933) 订阅宿主导航事件: 多页 PDF 时接管"切换图片"导航优先在
+    // 文档内翻页(→/←/PageDown/PageUp/Home/End/滚轮/infoBar 按钮等均
+    // 生效); 末页/首页放行宿主切下一/上一文件
+    host->input_register(onHostInputEvent, nullptr);
 
     // 页码角标 (v8 屏幕绘制)
     host->ui_register_draw(drawOverlay, nullptr);
@@ -420,7 +447,7 @@ const FccPluginApi kPluginApi = {
     FCC_PLUGIN_API_VERSION,  // version
     FCC_CAT_FILE_FORMAT,     // category
     "fcc_pdf_plugin",        // name
-    "PDF 文档查看 (PDFium 渲染, 多页翻页 PageUp/PageDown)",  // description
+    "PDF 文档查看 (PDFium 渲染, 多页文档, 切换图片优先翻页)",  // description
     pluginInit,              // init
     pluginShutdown,          // shutdown
     pluginUpdate,            // update

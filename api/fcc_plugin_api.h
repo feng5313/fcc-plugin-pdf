@@ -127,6 +127,13 @@ extern "C" {
 #define FCC_KEY_F11  300
 #define FCC_KEY_F12  301
 
+// (#2933) 宿主导航事件(经 input_register 回调广播): key=导航意图
+// (+1/-1=next/prev_image, +2/-2=page down/up, +3/-3=last/first_image)。
+// 宿主在图片导航意图层(showImageSkipSmall/Page/First/Last)执行前广播;
+// 插件返回 true=已接管(如多页文档在文档内翻页), 宿主跳过目录切换;
+// 返回 false=宿主继续原有导航。主线程同步(回调内勿再调用宿主导航)。
+#define FCC_EVENT_NAVIGATE 102
+
 // ============================================================================
 // API Version
 // ============================================================================
@@ -242,7 +249,8 @@ typedef struct FccHostApi {
     // ---- Input hooks ----
     // Register keyboard/mouse event callback
     // callback receives: event_type, key, x, y, modifiers
-    // event_type: 0=key_down, 1=key_up, 2=mouse_move, 3=mouse_down, 4=mouse_up, 5=wheel
+    // event_type: 0=key_down, 1=key_up, 2=mouse_move, 3=mouse_down, 4=mouse_up, 5=wheel,
+    //             102=FCC_EVENT_NAVIGATE(宿主导航事件, 见顶部宏; 返回true=接管)
     void (*input_register)(bool (*callback)(int event_type, int key, int x, int y, int modifiers, void*), void* userdata);
     // Simulate input (inject events)
     void (*input_inject_key)(int key, bool down);
