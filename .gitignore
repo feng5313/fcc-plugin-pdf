@@ -1,19 +1,49 @@
-# 构建目录
+# Build directory
 build/
 build_*/
 
-# 事务运行期数据
-.peng/
+# 事务/工具运行期数据 (覆盖 .peng/ 目录与 .peng_wd.lock)
+.peng*
 
-# 下载临时文件
+temp/
+
+# PDFium 下载临时物 (3rd/pdfium/ 预编译包本体已入库: bin/lib/include/licenses 原样提交, 勿重复忽略)
 3rd/*.tgz
 3rd/pkg_list.txt
 
-# 测试运行期产物
-temp/
+# 测试运行期产物 (#2932 验收: 宿主 --gen-thumb 生成的缩略图缓存)
+test/.fcc_cache/
 
-# IDE
+# Python bytecode cache (test/gen_test_pdf.py 运行时生成)
+__pycache__/
+*.pyc
+
+# IDE files
 .vs/
 .vscode/
+.idea/
 *.user
-.peng_wd.lock 
+*.suo
+*.opendb
+*.opensdf
+*.sdf
+*.db
+
+# Temporary files
+*.tmp
+*.log
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+
+# Backward crash dumps and minidumps
+*.dmp
+*.crash
+
+# CMake cache files in source dir (if any)
+CMakeCache.txt
+CMakeFiles/

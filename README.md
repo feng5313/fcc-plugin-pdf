@@ -1,10 +1,91 @@
-# fcc-plugin-pdf
+# fcc PDF 插件（fcc-plugin-pdf）风景，须有风！
+# fcc PDF Plugin (fcc-plugin-pdf) — A landscape needs wind!
 
-[fcc](../fcc) 看图软件的 PDF 文件格式插件 —— 使 fcc 支持打开浏览 PDF 文档。
+[fcc（风吹吹 / Fan See See）](https://github.com/feng5313/fcc) 看图软件的 PDF 文件格式插件：
+PDFium 渲染看图 + 多页翻页 + 系统级集成，让 fcc 像看图一样看 PDF。
 
-- 插件: `fcc_pdf_plugin.dll`（标准 fcc 插件 C ABI, FCC_CAT_FILE_FORMAT）
-- 渲染引擎: **PDFium 160.0.8179.0**（Chrome 同款引擎）
-- 多页翻页: PageDown / PageUp（可自定义键位），左下角页码角标
+A PDF file-format plugin for [fcc (Fan See See)](https://github.com/feng5313/fcc):
+PDFium rendering, multi-page navigation and system-level integration —
+view PDFs in fcc just like images.
+
+- 插件：`fcc_pdf_plugin.dll`（标准 fcc 插件 C ABI，`FCC_CAT_FILE_FORMAT` 文件格式类）
+- 渲染引擎：**PDFium 160.0.8179.0**（Chrome 同款引擎，预编译二进制随仓库分发）
+- 多页翻页：PageDown / PageUp（可自定义键位），左下角页码角标（i18n 五语种）
+- 系统集成：`.pdf` 文件类型注册（HKCU，无需管理员）+ 资源管理器缩略图（复用主工程 FccThumb.dll）
+
+---
+
+## 🛠️ 快速开始 / Quick Start
+
+### 前置条件（Windows）/ Prerequisites (Windows)
+
+- **Visual Studio** + C++ 工作负载（/MT 运行时，与主工程插件构建约定一致）
+  **Visual Studio** + C++ workload (/MT runtime, same as the main project's plugin conventions)
+- **CMake ≥ 3.16**、**tar / curl**（Windows 10+ 系统自带）
+  **CMake ≥ 3.16**, **tar / curl** (bundled with Windows 10+)
+- **Python3**（仅生成测试 PDF 需要）
+  **Python3** (only for generating test PDFs)
+
+### 构建与部署 / Build & Deploy
+
+```bat
+3rd\fetch_pdfium.bat                       :: 首次：下载 PDFium 到 3rd\pdfium\（仓库已含，一般无需执行）
+build.bat                                  :: 编译并部署到默认 fcc 插件目录 D:\work\fcc\build\Release\plugins\
+build.bat D:\path\to\plugins               :: 自定义 fcc 插件目录
+```
+
+构建基于 CMake 独立工程（`CMakeLists.txt`，参照主工程 `src/plugins/plugin_cmake.cmake`
+约定：/MT + /utf-8 /W1 /EHa + NOMINMAX + 显式导出 `fcc_plugin_get_api`，多配置输出钉死到
+plugins/ 根）。`build.bat` 封装 configure + build + 部署全流程，禁止直接调用 cmake。
+
+部署产物（三件套，构建自动复制到 fcc `plugins/` 目录）：
+
+| 产物 | 说明 |
+|------|------|
+| `fcc_pdf_plugin.dll` | 插件本体 |
+| `pdfium.dll` | PDFium 运行时依赖（宿主加载插件前已 SetDllDirectory 覆盖搜索路径） |
+| `LICENSE-pdfium.txt` | PDFium 许可证文本（合规义务：许可文本随发布物随附分发） |
+
+### 测试 / Test
+
+```bat
+cd test
+python gen_test_pdf.py test_multipage.pdf             :: 生成 5 页测试 PDF（纯 Python 手写 PDF 字节）
+D:\work\fcc-plugin-pdf\build\Release\fcc_pdf_test.exe :: 独立单元测试（stub 宿主，不依赖 fcc.exe）
+```
+
+- 单元测试 15 项全过：导出/init/register_format(.pdf,cat=3)/can_handle 正反例/page_count=5/
+  decode_image 1240x1754 + 像素验证（白底/黑边框/页码笔画）/extract_page 指定页+越界失败/
+  create_thumbnail 181x256 精确等比/get_metadata JSON/翻页管线（连续翻页像素变化/越界忽略/
+  切文件清 override）/shutdown。测试自动设 `FCC_PDF_SYSREG_DISABLE=1`（系统级集成在测试
+  进程内静默跳过，避免真实写注册表）。
+- 宿主集成验证：启动 fcc.exe（自动测试务必加 `--exit-sec 5`）后日志应出现
+  `Loaded: fcc_pdf_plugin [8] OK`、`Registered format: .pdf (cat=3)`、
+  `Scan complete, ... custom format(s) registered: .pdf .webm`；keybind 注册进宿主
+  动作系统（/actions 可见 pdf_next_page/pdf_prev_page）。
+- 缩略图 CLI：`fcc.exe --gen-thumb test\test_multipage.pdf` 走插件解码生成
+  `test\.fcc_cache\` 缩略图缓存（运行期产物，已 gitignore）。
+
+---
+
+## 功能 / Features
+
+| 能力 | 实现 |
+|------|------|
+| 打开 PDF | `decode_image`：首页 150 DPI 渲染为 RGBA（A4 → 1240x1754） |
+| 缩略图 | `create_thumbnail`：按 maxDim 精确等比低分辨率渲染 |
+| 多页翻页 | 插件内实现：keybind（PageDown/PageUp）+ `set_display_override` 推送 + 左下角页码角标（i18n 五语种模板） |
+| 元数据 | `get_metadata`：JSON（页数/页面尺寸/DPI） |
+| 页提取 | `extract_page` / `page_count`（API 完整性，宿主当前未接线，供未来使用） |
+
+设计细节：
+
+- PDFium 非线程安全 → 全局互斥锁串行化（宿主解码池线程 + 主线程翻页）
+- UTF-8 路径经 `MultiByteToWideChar` + `_wfopen` 读入内存，`FPDF_LoadMemDocument` 解析（规避 ANSI 路径中文问题）
+- 翻页 override 像素由宿主 memcpy 拷贝（`PluginHost::setDisplayOverrideSrc`），推送后立即释放
+- 页码角标每帧检测内容，无内容时 `ui_draw_set_active(false)` 让宿主空闲休眠优化生效
+- `update()` 每帧检测当前文件切换：离开 PDF 时自动清除 override 恢复正常显示
+- 已知编译坑：`WinSock2.h` 含 `#define s_host` 访问宏 → 插件静态变量命名避开 + `WIN32_LEAN_AND_MEAN` 瘦身 windows.h
 
 ## 渲染库选型说明
 
@@ -16,51 +97,14 @@
 
 选定理由：无传染、允许商用/闭源/再分发/销售，与 fcc 付费体系完全兼容（父事务 #2923 已核验）。
 合规义务执行：`3rd/pdfium/` 原样保留 LICENSE 与 licenses/ 全量组件许可；构建时随发布物复制
-`LICENSE-pdfium.txt` 至 plugins/ 目录（Apache-2.0 文本随附分发）；使用官方预编译包未修改源码。
+`LICENSE-pdfium.txt` 至 plugins/ 目录（许可文本随附分发）；使用官方预编译包未修改源码。
 
-## 目录结构
+## 多页机制说明
 
-```
-api/fcc_plugin_api.h    插件 C ABI 头（复制自 fcc 主工程 v46）
-src/pdf_plugin.cpp      插件实现（渲染+翻页+页码角标）
-src/pdf_system_integration.cpp/h  系统级集成（.pdf 文件类型注册 + 资源管理器缩略图 shellex）
-3rd/pdfium/             PDFium 预编译包（bin/pdfium.dll + lib/pdfium.dll.lib + include/ + LICENSE）
-3rd/fetch_pdfium.bat    依赖获取脚本（可重现，直连失败自动走本地 SOCKS 代理）
-test/gen_test_pdf.py    生成 5 页测试 PDF（纯 Python 手写 PDF 字节）
-test/test_plugin_host.cpp  独立单元测试（stub 宿主 API，不依赖 fcc.exe）
-build.bat               构建脚本
-```
-
-## 构建与部署
-
-```bat
-3rd\fetch_pdfium.bat                :: 首次: 下载 PDFium 到 3rd\pdfium\
-build.bat                           :: 编译（默认部署到 D:\work\fcc\build\Release\plugins\）
-build.bat D:\path\to\plugins        :: 自定义 fcc 插件目录
-```
-
-产物（部署到 fcc plugins/ 目录）：
-- `fcc_pdf_plugin.dll` — 插件本体
-- `pdfium.dll` — 运行时依赖（宿主加载插件前已 SetDllDirectory 覆盖搜索路径）
-- `LICENSE-pdfium.txt` — Apache-2.0 许可证文本
-
-## 功能
-
-| 能力 | 实现 |
-|------|------|
-| 打开 PDF | `decode_image`：首页 150 DPI 渲染为 RGBA（A4 → 1240x1754） |
-| 缩略图 | `create_thumbnail`：按 maxDim 精确等比低分辨率渲染 |
-| 多页翻页 | 插件内实现：keybind（PageDown/PageUp）+ `set_display_override` 推送 + 左下角页码角标（i18n 五语种模板） |
-| 元数据 | `get_metadata`：JSON（页数/页面尺寸/DPI） |
-| 页提取 | `extract_page` / `page_count`（API 完整性，宿主当前未接线，供未来使用） |
-
-设计细节：
-- PDFium 非线程安全 → 全局互斥锁串行化（宿主解码池线程 + 主线程翻页）
-- UTF-8 路径经 `MultiByteToWideChar` + `_wfopen` 读入内存，`FPDF_LoadMemDocument` 解析（规避 ANSI 路径中文问题）
-- 翻页 override 像素由宿主 memcpy 拷贝（`PluginHost::setDisplayOverrideSrc`），推送后立即释放
-- 页码角标每帧检测内容，无内容时 `ui_draw_set_active(false)` 让宿主空闲休眠优化生效
-- `update()` 每帧检测当前文件切换：离开 PDF 时自动清除 override 恢复正常显示
-- 已知编译坑：`WinSock2.h` 含 `#define s_host` 访问宏 → 插件静态变量命名避开 + `WIN32_LEAN_AND_MEAN` 瘦身 windows.h
+fcc 通用 file-format 插件 API（`decode_image`/`free_pixels` 是宿主唯一调用面）不提供多页导航
+（`extract_page`/`page_count` 已声明但宿主未接线；webm 动画走专用 facade，不适用于通用插件）。
+本插件通过宿主已有能力（keybind v5 / set_display_override v4 / draw_text_screen v8 / add_translation v14）
+在插件内实现完整翻页浏览，零主工程改动。
 
 ## 系统级集成 (#2929)
 
@@ -92,52 +136,39 @@ build.bat D:\path\to\plugins        :: 自定义 fcc 插件目录
 实测证据（本机）：reg query 验证全部键值与路径正确、UserChoice=MSEdgePDF 及 Hash
 原样未动、二次启动日志「registry already up-to-date — no SHChangeNotify」幂等成立。
 
-**缩略图生成链路现状（如实说明）**：Explorer→FccThumb（已接管 .pdf，无扩展名门槛）
-→ 缓存 miss 时：fcc.exe 在运行则等主程序写缓存；不在运行则派生
-`fcc.exe --gen-thumb x.pdf`。实测该 CLI 普通图像分支不装载插件宿主
-（仅视频/音乐分支装载），`.pdf` 解码断链（退出码 1、无 .fcc_cache 产物；jpg 对照
-exit 0 正常出缓存）→ 修复方案（通用设计，零 pdf 字样，见事务 report 待父事务审批）：
-`thumb_gen_cli.cpp` 普通图像分支同样 `plugins().load(true)`，所有文件格式插件受益。
+**缩略图生成链路**：Explorer→FccThumb（已接管 .pdf，无扩展名门槛）→ 缓存 miss 时：
+fcc.exe 在运行则等主程序写缓存；不在运行则派生 `fcc.exe --gen-thumb x.pdf`，普通图像
+分支 CLI 已装载插件宿主（见下节主工程配合①），`.pdf` 经插件解码生成缓存。
 
-## 多页机制说明
-
-fcc 通用 file-format 插件 API（`decode_image`/`free_pixels` 是宿主唯一调用面）不提供多页导航
-（`extract_page`/`page_count` 已声明但宿主未接线；webm 动画走专用 facade，不适用于通用插件）。
-本插件通过宿主已有能力（keybind v5 / set_display_override v4 / draw_text_screen v8 / add_translation v14）
-在插件内实现完整翻页浏览，零主工程改动。
-
-## 已知限制（需主工程决策，须为通用改动）
+## 主工程配合事项（通用改动，均已落地）
 
 fcc 插件生态的既有模式：**扩展名的列表准入由主工程内建扩展表决定**（`image_list.cpp` 的
-`imageExtensions`/`videoExtensions`——`.webm`/`.avif` 均已内建），插件只负责解码。
-`.pdf` 目前仅靠插件 `register_format` 动态注册，而宿主启动时 `build()` 早于插件异步加载完成
-（mpv 插件加载耗时使注册延迟），导致**命令行/文件关联直接打开 .pdf 会“未找到图片”退出**。
-已运行实例中浏览（列表 addPluginFiles 补扫机制）正常。
+`imageExtensions`/`videoExtensions`——`.webm`/`.avif` 均已内建），插件只负责解码。本插件
+所需的两项主工程配合均为通用 API 改动（零格式字样，风主令 #2923 原则），已在主工程落地：
 
-**主工程配合需求（风主令 #2923 原则：主工程内禁止任何格式专属改动，只能通用 API）**：
-`ImageList::isImageFile` 静态表未命中时追加查询插件已注册格式
-（`PluginHost::findFileFormatPlugin(ext) != nullptr` 或 registeredExtensions），插件格式
-即可进入命令行/关联打开与浏览列表 —— 任意文件格式插件通用受益，零格式字样。
-缩略图 CLI 断链的通用修复见上文「系统级集成」节。两项均已写入事务 #2929 report
-待父事务审批，批准前不动主工程。
+1. **插件格式进列表准入**：`ImageList::isImageFile` 静态表未命中时追加查询插件已注册
+   格式（`isPluginImageFormat(ext)`）——插件格式即可进入命令行/关联打开与浏览列表，
+   任意文件格式插件通用受益。
+2. **缩略图 CLI 装载插件宿主**：`thumb_gen_cli.cpp` 普通图像分支 CLI 模式同样
+   `plugins().load(false)` + `waitPluginScanDone`（与视频/音乐分支同模式）——
+   `--gen-thumb` 对插件注册格式生效。
 
-## 测试
+## 目录结构
 
-```bat
-cd test
-python gen_test_pdf.py test_multipage.pdf       :: 生成 5 页测试 PDF
-D:\work\fcc-plugin-pdf\build\Release\fcc_pdf_test.exe   :: 独立单元测试（stub 宿主）
 ```
-
-单元测试 15 项全过：导出/init/register_format(.pdf,cat=3)/can_handle 正反例/page_count=5/
-decode_image 1240x1754 + 像素验证（白底/黑边框/页码笔画）/extract_page 指定页+越界失败/
-create_thumbnail 181x256 精确等比/get_metadata JSON/翻页管线（连续翻页像素变化/越界忽略/
-切文件清 override）/shutdown。测试自动设 `FCC_PDF_SYSREG_DISABLE=1`（系统级集成在测试
-进程内静默跳过，避免真实写注册表）。
-
-宿主集成验证（fcc 日志证据）：`Loaded: fcc_pdf_plugin [8] OK`、
-`Registered format: .pdf (cat=3)`、keybind 注册进宿主动作系统（/actions 可见
-pdf_next_page/pdf_prev_page）、`Scan complete, 2 custom format(s) registered: .pdf .webm`。
+api/fcc_plugin_api.h    插件 C ABI 头（复制自 fcc 主工程 v46）
+src/pdf_plugin.cpp      插件实现（渲染+翻页+页码角标）
+src/pdf_system_integration.cpp/h  系统级集成（.pdf 文件类型注册 + 资源管理器缩略图 shellex）
+3rd/pdfium/             PDFium 预编译包（bin/pdfium.dll + lib/pdfium.dll.lib + include/ + LICENSE + licenses/）
+3rd/fetch_pdfium.bat    依赖获取脚本（可重现，直连失败自动走本地 SOCKS 代理）
+test/gen_test_pdf.py    生成 5 页测试 PDF（纯 Python 手写 PDF 字节）
+test/test_multipage.pdf 测试输入（上述脚本产物，已入库）
+test/test_plugin_host.cpp  独立单元测试（stub 宿主 API，不依赖 fcc.exe）
+CMakeLists.txt          独立 CMake 工程
+build.bat               构建+部署脚本
+LICENSE                 Apache-2.0（本插件开源许可）
+AGENTS.md               AI 协作开发规范
+```
 
 ## 后续扩展方向
 
@@ -158,8 +189,14 @@ pdf_next_page/pdf_prev_page）、`Scan complete, 2 custom format(s) registered: 
    工程 JSON 落盘 → 主程序打开原生进入编辑。编辑模式触发钩子若需主工程支持，评估后
    写入 report 由父事务决策。
 
-## 许可证
+---
 
-- 本插件源码: 遵循 fcc 主工程 LICENSE（闭源商业，付费体系见 `src/pay/` 相关声明）
-- PDFium: Apache-2.0（`3rd/pdfium/LICENSE`，随发布物分发 `LICENSE-pdfium.txt`）
-- pdfium-binaries 打包脚本: MIT（上游仓库许可，仅覆盖打包脚本，二进制遵循 PDFium 的 Apache-2.0）
+## ⚖️ 许可证 / License
+
+- **本插件：Apache-2.0 开源**，完整条款见 [LICENSE](./LICENSE)。
+  **This plugin is open source under Apache-2.0** — full terms: [LICENSE](./LICENSE).
+- **PDFium 依赖亦为 Apache-2.0**（发布物随附 `LICENSE-pdfium.txt`，全量组件许可原文见
+  `3rd/pdfium/licenses/`）——依赖与本体许可同源，合规清晰。
+- pdfium-binaries 打包脚本仓库为 MIT（仅覆盖打包脚本，tgz 二进制遵循 PDFium 自身许可）。
+
+## ⚠️ 开发中 / Under development
