@@ -140,7 +140,7 @@ extern "C" {
 // = FccHostApi 当前布局版本(下方尾部追加的 vN 历史标记最大值)。
 // host 拒绝 version > 本值的插件; v37 起中段 python_* 字段已删除 → 布局
 // 与 v4~v36 全部不兼容, MIN=37 拒绝旧布局插件(仅同版本布局可加载)。
-#define FCC_PLUGIN_API_VERSION 46
+#define FCC_PLUGIN_API_VERSION 47
 // host 接受的插件最低版本(v37: python_* 字段删除=中段布局变化, 旧版插件
 // 按旧偏移读字段必然错位 → 拒绝加载并日志提示更新插件)
 #define FCC_PLUGIN_API_VERSION_MIN 37
@@ -1175,6 +1175,18 @@ typedef struct FccFileFormatPluginFuncs {
                          uint8_t** outPixels, int* outW, int* outH);
     // Get page/frame count for multi-page formats (PDF, TIFF, animated WEBP)
     int (*page_count)(const char* path);
+
+    // ---- Editable project bridge (v47) ----
+    // 通用编辑提供者协议(任何插件格式受益, 宿主零插件格式知识):
+    // 宿主编辑入口对非原生格式请求"可编辑工程", 插件产出 .fcc 工程文件路径;
+    // 宿主原生编辑该工程; 保存后宿主按工程 metadata 的 fcc_edit_source 键
+    // 调 save_back_to_source 把编辑结果写回原源文件。
+    // 返回值生命周期: make_edit_project 返回静态缓冲(宿主立即拷贝), NULL=不支持
+    const char* (*make_edit_project)(const char* source_path);
+    // source_path: 原源文件(即工程 metadata fcc_edit_source 的值)
+    // project_path: 编辑后的 .fcc 工程路径(插件从工程读全部写回参数)
+    // 返回 1=成功 0=失败
+    int (*save_back_to_source)(const char* source_path, const char* project_path);
 } FccFileFormatPluginFuncs;
 
 // ---- Display/rendering plugin functions (v4) ----
