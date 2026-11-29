@@ -1,0 +1,16 @@
+# 构建目录
+build/
+build_*/
+
+# 事务运行期数据
+.peng/
+
+# 下载临时文件
+3rd/*.tgz
+3rd/pkg_list.txt
+
+# IDE
+.vs/
+.vscode/
+*.user
+.peng_wd.lock 

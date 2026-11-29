@@ -1,0 +1,330 @@
+// ============================================================================
+// fcc_pdf_plugin 独立单元测试 — 直接 LoadLibrary 插件验证解码功能
+// 不依赖 fcc.exe 宿主 (规避启动时序), stub FccHostApi 提供最小回调表。
+// 验证: 插件导出/init/register_format/decode_image/extract_page/
+//       page_count/create_thumbnail + 渲染像素正确性 (白底/黑边框/页码)
+// 用法: fcc_pdf_test.exe [pdf路径] [插件dll路径]
+// ============================================================================
+#include "../api/fcc_plugin_api.h"
+
+#include <windows.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdarg>
+#include <cstring>
+#include <string>
+
+// ---------- stub host API ----------
+static bool s_formatRegistered = false;
+
+// 翻页测试桩: 记录 keybind 回调与 override 推送
+static void (*s_keybindCb)(const char*, void*) = nullptr;
+static void* s_keybindUserdata = nullptr;
+static const char* s_curFilePath = nullptr;   // 模拟宿主当前文件
+static uint8_t* s_overridePix = nullptr;      // override 推送副本
+static int s_overrideW = 0, s_overrideH = 0;
+static int s_clearCount = 0;
+
+static bool stub_register_format(const char* ext, int category) {
+    printf("[stub] register_format(%s, cat=%d)\n", ext, category);
+    if (ext && 0 == strcmp(ext, ".pdf") && category == 3) s_formatRegistered = true;
+    return true;
+}
+static void stub_log(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    printf("[stub log] ");
+    vprintf(fmt, ap);
+    va_end(ap);
+}
+static void stub_keybind_register_action(const char*, const char*, const char*,
+                                          void (*cb)(const char*, void*), void* ud) {
+    s_keybindCb = cb;
+    s_keybindUserdata = ud;
+}
+static void stub_keybind_register_binding(const char*, int, int, int, const char*) {}
+static void stub_ui_register_draw(void (*)(void*), void*) {}
+static void stub_add_translation(const char*, const char*, const char*) {}
+static void stub_viewer_get_screen_size(int* w, int* h) { *w = 3840; *h = 2160; }
+static const char* stub_get_current_file_path() { return s_curFilePath; }
+static bool stub_set_display_override(const uint8_t* rgba, int w, int h) {
+    free(s_overridePix);
+    s_overridePix = (uint8_t*)malloc((size_t)w * h * 4);
+    memcpy(s_overridePix, rgba, (size_t)w * h * 4);
+    s_overrideW = w;
+    s_overrideH = h;
+    return true;
+}
+static void stub_clear_display_override() { ++s_clearCount; }
+
+static FccHostApi makeStubHost() {
+    FccHostApi h = {};
+    h.version = FCC_PLUGIN_API_VERSION;
+    h.register_format = stub_register_format;
+    h.log = stub_log;
+    h.keybind_register_action = stub_keybind_register_action;
+    h.keybind_register_binding = stub_keybind_register_binding;
+    h.ui_register_draw = stub_ui_register_draw;
+    h.add_translation = stub_add_translation;
+    h.viewer_get_screen_size = stub_viewer_get_screen_size;
+    h.get_current_file_path = stub_get_current_file_path;
+    h.set_display_override = stub_set_display_override;
+    h.clear_display_override = stub_clear_display_override;
+    return h;
+}
+
+// ---------- 像素辅助 ----------
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// 统计区域平均亮度 (0-255)
+static double regionMean(const uint8_t* rgba, int w, int h, int x0, int y0, int x1, int y1) {
+    x0 = clampi(x0, 0, w - 1); y0 = clampi(y0, 0, h - 1);
+    x1 = clampi(x1, 1, w); y1 = clampi(y1, 1, h);
+    double sum = 0;
+    long n = 0;
+    for (int y = y0; y < y1; y += 3) {
+        for (int x = x0; x < x1; x += 3) {
+            const uint8_t* p = rgba + ((size_t)y * w + x) * 4;
+            sum += 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+            ++n;
+        }
+    }
+    return n ? sum / n : -1.0;
+}
+
+// 行上是否存在暗像素 (找黑色边框)
+static bool rowHasDark(const uint8_t* rgba, int w, int y, int x0, int x1) {
+    for (int x = x0; x < x1; ++x) {
+        const uint8_t* p = rgba + ((size_t)y * w + x) * 4;
+        if (p[0] < 100 && p[1] < 100 && p[2] < 100) return true;
+    }
+ return false;
+}
+
+// ---------- main ----------
+int main(int argc, char** argv) {
+    const char* pdfPath = argc > 1 ? argv[1] : "test_multipage.pdf";
+    const char* dllPath = argc > 2
+        ? argv[2]
+        : "D:\\work\\fcc\\build\\Release\\plugins\\fcc_pdf_plugin.dll";
+
+    printf("== fcc_pdf_plugin 单元测试 ==\nPDF: %s\nDLL: %s\n\n", pdfPath, dllPath);
+
+    HMODULE dll = nullptr;
+    {
+        // 插件依赖 pdfium.dll 与其同目录: 先把该目录加入搜索路径
+        std::string dir(dllPath);
+        size_t slash = dir.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            dir.resize(slash);
+            SetDllDirectoryA(dir.c_str());
+        }
+        dll = LoadLibraryA(dllPath);
+    }
+    if (!dll) {
+        printf("FAIL: LoadLibrary 错误 %lu\n", GetLastError());
+        return 1;
+    }
+    auto getApi = (const FccPluginApi* (*)())GetProcAddress(dll, "fcc_plugin_get_api");
+    if (!getApi) {
+        printf("FAIL: 无导出 fcc_plugin_get_api\n");
+        FreeLibrary(dll);
+        return 1;
+    }
+    const FccPluginApi* api = getApi();
+    if (!api || api->category != FCC_CAT_FILE_FORMAT || !api->init || !api->funcs) {
+        printf("FAIL: api 结构异常 (name=%s)\n", api ? api->name : "(null)");
+        FreeLibrary(dll);
+        return 1;
+    }
+    printf("[OK] 导出: name=%s version=%u\n", api->name, api->version);
+
+    FccHostApi host = makeStubHost();
+    if (!api->init(&host)) {
+        printf("FAIL: init 返回 false\n");
+        FreeLibrary(dll);
+        return 1;
+    }
+    if (!s_formatRegistered) {
+        printf("FAIL: init 未注册 .pdf (cat=3)\n");
+        api->shutdown();
+        FreeLibrary(dll);
+        return 1;
+    }
+    printf("[OK] init + register_format(.pdf, cat=3)\n");
+
+    const FccFileFormatPluginFuncs* ff = (const FccFileFormatPluginFuncs*)api->funcs;
+    int failed = 0;
+
+    // ---- can_handle ----
+    if (!ff->can_handle || !ff->can_handle(".pdf") || (ff->can_handle && ff->can_handle(".jpg"))) {
+        printf("FAIL: can_handle\n");
+        ++failed;
+    } else {
+        printf("[OK] can_handle(.pdf)=true / can_handle(.jpg)=false\n");
+    }
+
+    // ---- page_count: 5 ----
+    int pages = ff->page_count ? ff->page_count(pdfPath) : 0;
+    if (pages != 5) {
+        printf("FAIL: page_count=%d (期望 5)\n", pages);
+        ++failed;
+    } else {
+        printf("[OK] page_count = 5\n");
+    }
+
+    // ---- decode_image: 首页 150DPI → A4 595x842pt → 1240x1754 ----
+    uint8_t* px = nullptr;
+    int w = 0, h = 0, ow = 0, oh = 0;
+    if (!ff->decode_image || !ff->decode_image(pdfPath, &px, &w, &h, &ow, &oh) || !px) {
+        printf("FAIL: decode_image\n");
+        ++failed;
+    } else {
+        printf("[OK] decode_image: %dx%d (orig %dx%d)\n", w, h, ow, oh);
+        if (w != 1240 || h != 1754) {
+            printf("FAIL: 尺寸 %dx%d 期望 1240x1754 (A4@150DPI)\n", w, h);
+            ++failed;
+        } else {
+            // 像素验证: 白底 / 黑色边框(20pt=42px处) / 中央大数字
+            double centerMean = regionMean(px, w, h, w / 2 - 100, h / 2 - 100, w / 2 + 100, h / 2 + 100);
+            double bgMean = regionMean(px, w, h, 120, 120, w - 120, 300);
+            bool hasBorder = rowHasDark(px, w, 90, 30, w - 30);
+            printf("     中心亮度=%.0f 背景=%.0f 边框=%s\n", centerMean, bgMean, hasBorder ? "有" : "无");
+            if (bgMean < 240) { printf("FAIL: 背景非白 (%.0f)\n", bgMean); ++failed; }
+            if (centerMean > 200) { printf("FAIL: 中心无页码笔画 (%.0f)\n", centerMean); ++failed; }
+            if (!hasBorder) { printf("FAIL: 未检出黑边框\n"); ++failed; }
+            if (ow != w || oh != h) { printf("FAIL: orig 尺寸不一致\n"); ++failed; }
+        }
+        ff->free_pixels(px);
+    }
+
+    // ---- extract_page(3): 第4页中央大数字4 ----
+    if (!ff->extract_page) {
+        printf("FAIL: extract_page 缺失\n");
+        ++failed;
+    } else {
+        uint8_t* p2 = nullptr;
+        int w2 = 0, h2 = 0;
+        if (!ff->extract_page(pdfPath, 3, &p2, &w2, &h2) || !p2) {
+            printf("FAIL: extract_page(3)\n");
+            ++failed;
+        } else {
+            double c = regionMean(p2, w2, h2, w2 / 2 - 100, h2 / 2 - 100, w2 / 2 + 100, h2 / 2 + 100);
+            printf("[OK] extract_page(3): %dx%d 中心亮度=%.0f\n", w2, h2, c);
+            if (c > 200) { printf("FAIL: 第4页中心无笔画\n"); ++failed; }
+            ff->free_pixels(p2);
+        }
+        // 越界页应失败
+        uint8_t* bad = (uint8_t*)0x1;
+        int bw = 0, bh = 0;
+        if (ff->extract_page(pdfPath, 99, &bad, &bw, &bh)) {
+            printf("FAIL: 越界页 99 未报错\n");
+            ++failed;
+        } else {
+            printf("[OK] 越界页 99 正确失败\n");
+        }
+    }
+
+    // ---- create_thumbnail(maxDim=256): A4 纵向 → 181x256 ----
+    if (!ff->create_thumbnail) {
+        printf("FAIL: create_thumbnail 缺失\n");
+        ++failed;
+    } else {
+        uint8_t* t = nullptr;
+        int tw = 0, th = 0;
+        if (!ff->create_thumbnail(pdfPath, &t, &tw, &th, 256) || !t) {
+            printf("FAIL: create_thumbnail\n");
+            ++failed;
+        } else {
+            printf("[OK] create_thumbnail(256): %dx%d\n", tw, th);
+            if (th != 256 || tw != 181) {
+                printf("FAIL: 缩略图尺寸 %dx%d 期望 181x256\n", tw, th);
+                ++failed;
+            }
+            double bg = regionMean(t, tw, th, 20, 20, tw - 20, 60);
+            if (bg < 240) { printf("FAIL: 缩略图背景非白 (%.0f)\n", bg); ++failed; }
+            ff->free_pixels(t);
+        }
+    }
+
+    // ---- get_metadata ----
+    if (!ff->get_metadata) {
+        printf("FAIL: get_metadata 缺失\n");
+        ++failed;
+    } else {
+        char buf[512] = {};
+        if (!ff->get_metadata(pdfPath, buf, sizeof(buf))) {
+            printf("FAIL: get_metadata 返回 false\n");
+            ++failed;
+        } else {
+            printf("[OK] get_metadata: %s\n", buf);
+            if (!strstr(buf, "\"pages\":5")) { printf("FAIL: metadata 页数\n"); ++failed; }
+        }
+    }
+
+    // ---- 翻页管线: update(文件感知) → keybind(翻页渲染) → override 推送 ----
+    if (!s_keybindCb) {
+        printf("FAIL: keybind 未注册回调\n");
+        ++failed;
+    } else {
+        // 模拟宿主打开 PDF: update 感知当前文件 → 插件加载页数
+        s_curFilePath = pdfPath;
+        if (!api->update) {
+            printf("FAIL: update 回调缺失\n");
+            ++failed;
+        } else {
+            api->update(0.0);
+            // PageDown x2 → 第3页 (0-based 2); 中心应为数字3笔画
+            s_keybindCb("pdf_next_page", s_keybindUserdata);
+            s_keybindCb("pdf_next_page", s_keybindUserdata);
+            if (!s_overridePix) {
+                printf("FAIL: 翻页未推送 override 像素\n");
+                ++failed;
+            } else {
+                double c = regionMean(s_overridePix, s_overrideW, s_overrideH,
+                                      s_overrideW / 2 - 100, s_overrideH / 2 - 100,
+                                      s_overrideW / 2 + 100, s_overrideH / 2 + 100);
+                printf("[OK] 翻页x2 → override %dx%d 中心亮度=%.0f (期望<200 有笔画)\n",
+                       s_overrideW, s_overrideH, c);
+                if (c > 200) { printf("FAIL: 第3页中心无笔画\n"); ++failed; }
+                // PageUp → 第2页
+                s_keybindCb("pdf_prev_page", s_keybindUserdata);
+                double c2 = regionMean(s_overridePix, s_overrideW, s_overrideH,
+                                       s_overrideW / 2 - 100, s_overrideH / 2 - 100,
+                                       s_overrideW / 2 + 100, s_overrideH / 2 + 100);
+                printf("[OK] 翻页-1 → 中心亮度=%.0f\n", c2);
+                if (c2 > 200) { printf("FAIL: 第2页中心无笔画\n"); ++failed; }
+                // 首页再按 PageUp 应忽略 (越界)
+                int clearBefore = s_clearCount;
+                s_keybindCb("pdf_prev_page", s_keybindUserdata);
+                s_keybindCb("pdf_prev_page", s_keybindUserdata);
+                if (s_clearCount != clearBefore) {
+                    printf("FAIL: 首页越界翻页不应触发 clear (clear=%d→%d)\n",
+                           clearBefore, s_clearCount);
+                    ++failed;
+                } else {
+                    printf("[OK] 首页越界翻页被忽略\n");
+                }
+            }
+            // 模拟切换到非 PDF 文件 → update 应清除 override
+            int clearBefore2 = s_clearCount;
+            s_curFilePath = "D:\\other\\photo.jpg";
+            api->update(1.0);
+            if (s_clearCount == clearBefore2) {
+                printf("FAIL: 切换文件未清除 override\n");
+                ++failed;
+            } else {
+                printf("[OK] 切换到非 PDF → override 已清除 (clear=%d)\n", s_clearCount);
+            }
+            s_curFilePath = nullptr;
+        }
+    }
+    free(s_overridePix);
+    s_overridePix = nullptr;
+
+    // ---- shutdown ----
+    if (api->shutdown) api->shutdown();
+    printf("\n== 结果: %s (失败 %d 项) ==\n", failed ? "FAIL" : "ALL PASS", failed);
+    FreeLibrary(dll);
+    return failed ? 1 : 0;
+}

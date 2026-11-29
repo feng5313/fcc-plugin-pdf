@@ -1,0 +1,74 @@
+# ============================================================================
+# fcc_pdf_plugin.dll — fcc PDF 文件格式插件 (PDFium 渲染)
+# 独立工程: 参照主工程 src/plugins/plugin_cmake.cmake 的插件构建约定
+#   - /MT 运行时 + /utf-8 /W1 /EHa + NOMINMAX
+#   - WINDOWS_EXPORT_ALL_SYMBOLS OFF + 显式导出 fcc_plugin_get_api
+#   - DLL 输出到 fcc 的 plugins/ 目录 (宿主 SetDllDirectory 已覆盖依赖搜索)
+# ============================================================================
+cmake_minimum_required(VERSION 3.16)
+project(fcc_pdf_plugin LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# fcc 主工程插件目录 (可 -DFCC_PLUGINS_DIR=... 覆盖)
+if(NOT FCC_PLUGINS_DIR)
+    set(FCC_PLUGINS_DIR "D:/work/fcc/build/Release/plugins" CACHE PATH "fcc plugins output dir")
+endif()
+
+# PDFium 预编译包 (bblanchon/pdfium-binaries chromium/8179, BSD-3-Clause)
+set(PDFIUM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rd/pdfium")
+if(NOT EXISTS "${PDFIUM_DIR}/include/fpdfview.h")
+    message(FATAL_ERROR "PDFium 未就绪: ${PDFIUM_DIR}/include/fpdfview.h 不存在 (运行 3rd/fetch_pdfium.bat 下载)")
+endif()
+
+add_library(fcc_pdf_plugin SHARED src/pdf_plugin.cpp)
+target_include_directories(fcc_pdf_plugin PRIVATE api "${PDFIUM_DIR}/include")
+target_link_libraries(fcc_pdf_plugin PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
+
+if(MSVC)
+    target_compile_options(fcc_pdf_plugin PRIVATE /utf-8 /W1 /EHa)
+    target_compile_definitions(fcc_pdf_plugin PRIVATE NOMINMAX)
+    # 与主工程/预编译 pdfium.lib 一致使用 /MT
+    set_target_properties(fcc_pdf_plugin PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+set_target_properties(fcc_pdf_plugin PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
+# VS 多配置生成器默认给每配置加子目录, 逐配置钉死到 plugins 根 (与主工程插件一致)
+set_target_properties(fcc_pdf_plugin PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${FCC_PLUGINS_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${FCC_PLUGINS_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${FCC_PLUGINS_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${FCC_PLUGINS_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${FCC_PLUGINS_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${FCC_PLUGINS_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${FCC_PLUGINS_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL "${FCC_PLUGINS_DIR}")
+
+# 运行时依赖 pdfium.dll 复制到 plugins/ (宿主加载插件前已 SetDllDirectory)
+if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
+    add_custom_command(TARGET fcc_pdf_plugin POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${FCC_PLUGINS_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFIUM_DIR}/bin/pdfium.dll" "${FCC_PLUGINS_DIR}/")
+endif()
+
+# Apache-2.0 许可证文本随发布物分发 (合规义务: 发布物须随附 PDFium 许可证)
+if(EXISTS "${PDFIUM_DIR}/LICENSE")
+    add_custom_command(TARGET fcc_pdf_plugin POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFIUM_DIR}/LICENSE" "${FCC_PLUGINS_DIR}/LICENSE-pdfium.txt")
+endif()
+
+# ---- 独立单元测试 (不依赖 fcc 宿主): stub HostApi 直接验证插件功能 ----
+option(FCC_BUILD_TEST "Build fcc_pdf_test standalone plugin test" ON)
+if(FCC_BUILD_TEST)
+    add_executable(fcc_pdf_test test/test_plugin_host.cpp)
+    target_include_directories(fcc_pdf_test PRIVATE api)
+    if(MSVC)
+        target_compile_options(fcc_pdf_test PRIVATE /utf-8 /W1)
+        set_target_properties(fcc_pdf_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    endif()
+    # 依赖插件的运行时拷贝: 测试运行前确保 dll/pdfium.dll 可加载
+    add_dependencies(fcc_pdf_test fcc_pdf_plugin)
+endif()
