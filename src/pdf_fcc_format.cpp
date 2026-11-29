@@ -1,0 +1,856 @@
+// pdf_fcc_format.cpp — 插件侧 .fcc 矢量工程读写实现
+// 格式与主工程 fcp_format/compat/editor 字节级兼容:
+//   · STORED ZIP(镜像 editor.cpp writeZipFile)
+//   · PNG 无压缩(stored zlib block, 8bit RGBA, colorType=6) — 主工程 stb 解码
+//   · stack.xml(<image w h fcc_version="1"> + <stack> + <layer/>)
+//   · fcc_curves / fcc_vstyle 字符串(%.6f 锚点, S token, | 分曲)
+#include "pdf_fcc_format.h"
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <algorithm>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace pdffcc {
+
+// ============================================================ 底层编码
+uint32_t crc32Calc(const void* data, size_t size) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? (0xEDB88320 ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        init = true;
+    }
+    const uint8_t* p = (const uint8_t*)data;
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < size; i++)
+        crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFF;
+}
+
+uint32_t adler32Calc(const void* data, size_t size) {
+    const uint8_t* p = (const uint8_t*)data;
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < size; i++) {
+        a = (a + p[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+static void putU16(std::string& out, uint16_t v) {
+    out.push_back(char(v & 0xFF));
+    out.push_back(char((v >> 8) & 0xFF));
+}
+static void putU32(std::string& out, uint32_t v) {
+    out.push_back(char(v & 0xFF));
+    out.push_back(char((v >> 8) & 0xFF));
+    out.push_back(char((v >> 16) & 0xFF));
+    out.push_back(char((v >> 24) & 0xFF));
+}
+static void putU32be(std::string& out, uint32_t v) {
+    out.push_back(char((v >> 24) & 0xFF));
+    out.push_back(char((v >> 16) & 0xFF));
+    out.push_back(char((v >> 8) & 0xFF));
+    out.push_back(char(v & 0xFF));
+}
+
+// zlib 流: 2字节头 0x78 0x01 + stored blocks(每块≤65535) + adler32 尾
+std::string zlibStore(const uint8_t* data, size_t size) {
+    std::string out;
+    out.push_back(char(0x78));
+    out.push_back(char(0x01));
+    size_t pos = 0;
+    if (size == 0) {  // 单个空 final block
+        out.push_back(char(0x01));
+        putU16(out, 0);
+        putU16(out, 0xFFFF);
+    } else {
+        while (pos < size) {
+            size_t n = std::min<size_t>(size - pos, 65535);
+            bool finalBlock = (pos + n >= size);
+            out.push_back(char(finalBlock ? 0x01 : 0x00));
+            putU16(out, (uint16_t)n);
+            putU16(out, (uint16_t)(~n & 0xFFFF));
+            out.append((const char*)data + pos, n);
+            pos += n;
+        }
+    }
+    putU32be(out, adler32Calc(data, size));
+    return out;
+}
+
+// ---- 极简 deflate: 单个 fixed-Huffman final 块 ----
+// 0-143→8bit(0x30+lit); 256(EOB)→7bit 0; 257-264→len3-10; 285→len258; dist1→5bit 0
+// 策略: 零游程>=4 → 匹配(仅 dist=1); 其余 literal。
+// 全透明/大面积零数据: 画布级数据 → 百字节级, 远优于 stored。
+struct BitWriter {
+    std::string& out;
+    uint32_t cur = 0;
+    int nbits = 0;
+    explicit BitWriter(std::string& o) : out(o) {}
+    void bit(int b) {
+        cur |= (uint32_t)(b & 1) << nbits;
+        if (++nbits == 8) { out.push_back(char(cur)); cur = 0; nbits = 0; }
+    }
+    // 码 MSB-first 逐位写入(LSB-first 位流)
+    void codeMSB(uint32_t val, int bits) {
+        for (int i = bits - 1; i >= 0; i--) bit((val >> i) & 1);
+    }
+    void flush() {
+        if (nbits > 0) { out.push_back(char(cur)); cur = 0; nbits = 0; }
+    }
+};
+
+static void deflateFixedHuff(const uint8_t* data, size_t size, std::string& out) {
+    BitWriter bw(out);
+    // 块头: BFINAL=1, BTYPE=01(fixed) — 位流 LSB-first: 先 1, 再 BTYPE 低位 1 高位 0
+    bw.bit(1);
+    bw.bit(1);
+    bw.bit(0);
+    size_t pos = 0;
+    while (pos < size) {
+        // 统计零游程(含当前字节, 无上限 — 258 码分段消化)
+        size_t z = 0;
+        while (pos + z < size && data[pos + z] == 0) z++;
+        if (z >= 4) {
+            // 首 literal 0 保证 dist=1 引用合法(前一字节存在于输出流且为 0)
+            bw.codeMSB(0x30, 8);  // literal 0
+            pos++;
+            z--;
+            while (z >= 258) { bw.codeMSB(0xC5, 8); bw.codeMSB(0, 5); z -= 258; pos += 258; }
+            while (z >= 3) {
+                size_t take = std::min<size_t>(z, 10);
+                bw.codeMSB(1 + (take - 3), 7);  // len码 257+take-3 → 7bit 值 take-2
+                bw.codeMSB(0, 5);                // dist 1
+                z -= take; pos += take;
+            }
+            while (z > 0) { bw.codeMSB(0x30, 8); z--; pos++; }  // 尾部 <3 零当 literal
+        } else {
+            // literal: 0-143→8bit(0x30+v); 144-255→9bit(0x190+v-144)
+            uint32_t b = data[pos];
+            if (b < 144) bw.codeMSB(0x30 + b, 8);
+            else bw.codeMSB(0x190 + (b - 144), 9);
+            pos++;
+        }
+    }
+    bw.codeMSB(0, 7);  // EOB(256)
+    bw.flush();
+}
+
+// zlib 流: fixed-Huffman deflate(stored 回退于空数据)
+std::string zlibDeflateFixed(const uint8_t* data, size_t size) {
+    std::string body;
+    if (size > 0) {
+        deflateFixedHuff(data, size, body);
+        // 兜底: 编码膨胀(理论不可能, 随机数据 ~+12.5%)仍比 stored 小于 2 倍时可用;
+        // fixed 块最坏 9bit/字节 + 头尾 < stored, 直接采用
+    } else {
+        body.push_back(char(0x01));  // 空 final stored block
+        putU16(body, 0);
+        putU16(body, 0xFFFF);
+    }
+    std::string out;
+    out.push_back(char(0x78));
+    out.push_back(char(0x01));
+    out += body;
+    putU32be(out, adler32Calc(data, size));
+    return out;
+}
+
+// PNG(无压缩, 8bit RGBA): 签名 + IHDR + IDAT(zlib stored, 每行前置过滤字节0) + IEND
+static void pngChunk(std::string& out, const char type[4], const std::string& data) {
+    putU32be(out, (uint32_t)data.size());
+    out.append(type, 4);
+    out.append(data);
+    std::string crcInput;
+    crcInput.append(type, 4);
+    crcInput.append(data);
+    putU32be(out, crc32Calc(crcInput.data(), crcInput.size()));
+}
+
+std::string encodePngRgba(const std::vector<uint8_t>& rgba, int w, int h) {
+    std::string out;
+    if (w <= 0 || h <= 0) return out;
+    size_t need = (size_t)w * h * 4;
+    if (rgba.size() < need) return out;
+    // 签名
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    out.append((const char*)sig, 8);
+    // IHDR: w h bitdepth colortype(6=RGBA) compression filter interlace
+    std::string ihdr;
+    putU32be(ihdr, (uint32_t)w);
+    putU32be(ihdr, (uint32_t)h);
+    ihdr.push_back(char(8));  // bit depth
+    ihdr.push_back(char(6));  // RGBA
+    ihdr.push_back(char(0));  // deflate
+    ihdr.push_back(char(0));  // adaptive filtering
+    ihdr.push_back(char(0));  // no interlace
+    pngChunk(out, "IHDR", ihdr);
+    // 原始数据: 每行 1 字节 filter type 0 + w*4 像素
+    std::string raw;
+    raw.reserve((size_t)h * (1 + (size_t)w * 4));
+    for (int y = 0; y < h; y++) {
+        raw.push_back(char(0));
+        const uint8_t* row = rgba.data() + (size_t)y * w * 4;
+        raw.append((const char*)row, (size_t)w * 4);
+    }
+    pngChunk(out, "IDAT", zlibDeflateFixed((const uint8_t*)raw.data(), raw.size()));
+    pngChunk(out, "IEND", std::string());
+    return out;
+}
+
+// STORED ZIP(字节级镜像主工程 writeZipFile)
+std::string buildZipStore(const std::vector<ZipEntry>& entries) {
+    struct CdRec { const ZipEntry* e; uint32_t offset; };
+    std::vector<CdRec> cds;
+    std::string out;
+    for (const auto& e : entries) {
+        uint32_t offset = (uint32_t)out.size();
+        // local file header
+        putU32(out, 0x04034b50);
+        putU16(out, 20);   // version needed
+        putU16(out, 0);    // flags
+        putU16(out, 0);    // method: STORED
+        putU16(out, 0);    // mod time
+        putU16(out, 0);    // mod date
+        putU32(out, e.crc);
+        putU32(out, (uint32_t)e.data.size());
+        putU32(out, (uint32_t)e.data.size());
+        putU16(out, (uint16_t)e.name.size());
+        putU16(out, 0);    // extra len
+        out += e.name;
+        out += e.data;
+        cds.push_back({&e, offset});
+    }
+    uint32_t cdStart = (uint32_t)out.size();
+    for (const auto& c : cds) {
+        putU32(out, 0x02014b50);
+        putU16(out, 20);   // version made by
+        putU16(out, 20);   // version needed
+        putU16(out, 0);    // flags
+        putU16(out, 0);    // compression
+        putU16(out, 0);    // mod time
+        putU16(out, 0);    // mod date
+        putU32(out, c.e->crc);
+        putU32(out, (uint32_t)c.e->data.size());
+        putU32(out, (uint32_t)c.e->data.size());
+        putU16(out, (uint16_t)c.e->name.size());
+        putU16(out, 0);    // extra len
+        putU16(out, 0);    // comment len
+        putU16(out, 0);    // disk number
+        putU16(out, 0);    // internal attrs
+        putU32(out, 0);    // external attrs
+        putU32(out, c.offset);
+        out += c.e->name;
+    }
+    uint32_t cdSize = (uint32_t)out.size() - cdStart;
+    putU32(out, 0x06054b50);
+    putU16(out, 0);
+    putU16(out, 0);
+    putU16(out, (uint16_t)cds.size());
+    putU16(out, (uint16_t)cds.size());
+    putU32(out, cdSize);
+    putU32(out, cdStart);
+    putU16(out, 0);
+    return out;
+}
+
+static uint32_t readU32(const std::string& s, size_t pos) {
+    if (pos + 4 > s.size()) return 0;
+    const uint8_t* p = (const uint8_t*)s.data() + pos;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t readU16(const std::string& s, size_t pos) {
+    if (pos + 2 > s.size()) return 0;
+    const uint8_t* p = (const uint8_t*)s.data() + pos;
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+// STORED ZIP 读取: 尾部找 EOCD → 中央目录遍历 → 本地头跳到数据
+bool readZipStore(const std::string& bytes, const std::string& name, std::string& out) {
+    if (bytes.size() < 22) return false;
+    size_t eocdPos = std::string::npos;
+    size_t scanEnd = bytes.size() - 22;
+    size_t scanFrom = scanEnd > 65535 ? scanEnd - 65535 : 0;
+    for (size_t i = scanEnd; ; i--) {
+        if (readU32(bytes, i) == 0x06054b50) { eocdPos = i; break; }
+        if (i == scanFrom) break;
+    }
+    if (eocdPos == std::string::npos) return false;
+    uint16_t count = readU16(bytes, eocdPos + 10);
+    uint32_t cdOffset = readU32(bytes, eocdPos + 16);
+    size_t pos = cdOffset;
+    for (uint16_t i = 0; i < count; i++) {
+        if (readU32(bytes, pos) != 0x02014b50) return false;
+        uint32_t crc = readU32(bytes, pos + 16);
+        uint32_t csize = readU32(bytes, pos + 20);
+        uint16_t nameLen = readU16(bytes, pos + 28);
+        uint16_t extraLen = readU16(bytes, pos + 30);
+        uint16_t commentLen = readU16(bytes, pos + 32);
+        uint32_t lho = readU32(bytes, pos + 42);
+        if (pos + 46 + nameLen > bytes.size()) return false;
+        std::string ename = bytes.substr(pos + 46, nameLen);
+        if (ename == name) {
+            // 本地头: 30 字节 + name + extra → 数据
+            if (readU32(bytes, lho) != 0x04034b50) return false;
+            uint16_t lNameLen = readU16(bytes, lho + 26);
+            uint16_t lExtraLen = readU16(bytes, lho + 28);
+            size_t dataPos = lho + 30 + lNameLen + lExtraLen;
+            if (dataPos + csize > bytes.size()) return false;
+            out = bytes.substr(dataPos, csize);
+            // CRC 校验(STORED, 数据即原文)
+            if (crc != 0 && crc32Calc(out.data(), out.size()) != crc) return false;
+            return true;
+        }
+        pos += 46 + (size_t)nameLen + extraLen + commentLen;
+    }
+    return false;
+}
+
+std::string xmlEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '\"': out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default: out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string xmlUnescape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '&' && i + 1 < s.size() && s[i + 1] == '#') {
+            // 数字实体
+            size_t semi = s.find(';', i);
+            if (semi != std::string::npos && semi - i <= 8) {
+                int code = 0;
+                bool ok = false;
+                if (s[i + 2] == 'x' || s[i + 2] == 'X') {
+                    if (semi > i + 3) { code = (int)strtol(s.c_str() + i + 3, nullptr, 16); ok = true; }
+                } else {
+                    if (semi > i + 2) { code = atoi(s.c_str() + i + 2); ok = true; }
+                }
+                if (ok) {
+                    // UTF-8 编码
+                    if (code < 0x80) out.push_back(char(code));
+                    else if (code < 0x800) {
+                        out.push_back(char(0xC0 | (code >> 6)));
+                        out.push_back(char(0x80 | (code & 0x3F)));
+                    } else {
+                        out.push_back(char(0xE0 | (code >> 12)));
+                        out.push_back(char(0x80 | ((code >> 6) & 0x3F)));
+                        out.push_back(char(0x80 | (code & 0x3F)));
+                    }
+                    i = semi;
+                    continue;
+                }
+            }
+            out.push_back(s[i]);
+        } else if (s[i] == '&') {
+            size_t semi = s.find(';', i);
+            if (semi != std::string::npos && semi - i <= 6) {
+                std::string ent = s.substr(i + 1, semi - i - 1);
+                if (ent == "amp") { out.push_back('&'); i = semi; continue; }
+                if (ent == "lt") { out.push_back('<'); i = semi; continue; }
+                if (ent == "gt") { out.push_back('>'); i = semi; continue; }
+                if (ent == "quot") { out.push_back('\"'); i = semi; continue; }
+                if (ent == "apos") { out.push_back('\''); i = semi; continue; }
+            }
+            out.push_back(s[i]);
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+// ============================================================ 曲线样式串
+// fcc_vstyle 一项: "size;hard;op;shape;fill;line.r,g,b,a;c1;r,g,b,a... — 主工程 formatFccVStyle 同格式
+std::string formatVStyle(const FccCurve& c) {
+    char buf[176];
+    snprintf(buf, sizeof buf, "%.4f;%.4f;%.4f;%d;%d;%d,%d,%d,%d;%d,%d,%d,%d;%d,%d,%d,%d;%.4f,%.4f,%.4f,%.4f;%d;%d;%d",
+             c.size, c.hardness, c.opacity, c.shape, c.fill ? 1 : 0,
+             c.line[0], c.line[1], c.line[2], c.line[3],
+             c.c1[0], c.c1[1], c.c1[2], c.c1[3],
+             c.c2[0], c.c2[1], c.c2[2], c.c2[3],
+             c.gx1, c.gy1, c.gx2, c.gy2,
+             c.mode, c.prSz, c.prOp);
+    return std::string(buf);
+}
+
+std::string encodeVStyleToken(const FccCurve& c) {
+    std::string s = formatVStyle(c);
+    for (auto& ch : s) {
+        if (ch == ';') ch = '_';
+        else if (ch == ',') ch = '-';
+    }
+    return "S" + s;
+}
+
+// fcc_curves 整层串: "[R:][I:][O:]x,y[,p];...;S_tok | ..." — %.6f 锚点
+// 前导 ';' 规则与主工程一致: 子曲线 2+ 首锚点也带 ';' (解析器容忍)
+std::string encodeCurvesAttr(const std::vector<FccCurve>& cs) {
+    std::string out;
+    for (size_t ci = 0; ci < cs.size(); ci++) {
+        const FccCurve& c = cs[ci];
+        if (ci > 0) out.push_back('|');
+        if (c.isRect) out += "R:";
+        if (c.inverted) out += "I:";
+        if (c.open) out += "O:";
+        bool hasPressure = !c.ps.empty();
+        for (size_t ai = 0; ai < c.xs.size(); ai++) {
+            char cb[80];
+            float pr = (hasPressure && ai < c.ps.size()) ? c.ps[ai] : 1.f;
+            if (std::abs(pr - 1.f) > 0.001f)
+                snprintf(cb, sizeof cb, "%s%.6f,%.6f,%.4f", (ai > 0) ? ";" : "",
+                         c.xs[ai], c.ys[ai], pr);
+            else
+                snprintf(cb, sizeof cb, "%s%.6f,%.6f", (ai > 0) ? ";" : "",
+                         c.xs[ai], c.ys[ai]);
+            out += cb;
+        }
+        if (!c.xs.empty())
+            out += ";" + encodeVStyleToken(c);
+    }
+    return out;
+}
+
+std::string encodeVStyleAttr(const std::vector<FccCurve>& cs) {
+    std::string out;
+    for (size_t i = 0; i < cs.size(); i++) {
+        if (i > 0) out.push_back('|');
+        out += formatVStyle(cs[i]);
+    }
+    return out;
+}
+
+// ---- 解析(镜像主工程 parseFccCurvesAttr/parseFccVStyleAttr) ----
+static void splitSemiLocal(const std::string& s, std::vector<std::string>& out) {
+    out.clear();
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        auto p = s.find(';', pos);
+        if (p == std::string::npos) { out.push_back(s.substr(pos)); break; }
+        out.push_back(s.substr(pos, p - pos));
+        pos = p + 1;
+    }
+}
+
+static void parseRgbalocal(const std::string& s, uint8_t out4[4]) {
+    int v[4] = {out4[0], out4[1], out4[2], out4[3]};
+    size_t pos = 0, idx = 0;
+    while (idx < 4 && pos <= s.size()) {
+        auto p = s.find(',', pos);
+        std::string tok = (p == std::string::npos) ? s.substr(pos) : s.substr(pos, p - pos);
+        v[idx++] = std::atoi(tok.c_str());
+        if (p == std::string::npos) break;
+        pos = p + 1;
+    }
+    for (int i = 0; i < 4; i++) out4[i] = (uint8_t)std::clamp(v[i], 0, 255);
+}
+
+// 解析样式串为纯样式列表, 再位置配对填充到 out[i] 的样式字段(锚点不动, 不足项保留默认)
+bool parseVStyleAttr(const std::string& attr, std::vector<FccCurve>& out) {
+    if (attr.empty()) return true;
+    size_t pos = 0;
+    size_t idx = 0;
+    while (pos <= attr.size()) {
+        auto pipe = attr.find('|', pos);
+        std::string one = (pipe == std::string::npos) ? attr.substr(pos) : attr.substr(pos, pipe - pos);
+        std::vector<std::string> f;
+        splitSemiLocal(one, f);
+        if (!f.empty() && idx < out.size()) {
+            FccCurve& st = out[idx];
+            if (f.size() > 0) st.size = std::clamp((float)atof(f[0].c_str()), 0.f, 100.f);
+            if (f.size() > 1) st.hardness = std::clamp((float)atof(f[1].c_str()), 0.f, 1.f);
+            if (f.size() > 2) st.opacity = std::clamp((float)atof(f[2].c_str()), 0.f, 1.f);
+            if (f.size() > 3) st.shape = std::clamp(atoi(f[3].c_str()), 0, 3);
+            if (f.size() > 4) st.fill = atoi(f[4].c_str()) != 0 ? 1 : 0;
+            if (f.size() > 5) parseRgbalocal(f[5], st.line);
+            if (f.size() > 6) parseRgbalocal(f[6], st.c1);
+            if (f.size() > 7) parseRgbalocal(f[7], st.c2);
+            if (f.size() > 8) {
+                // p 字段: "gx1,gy1,gx2,gy2"
+                size_t pp = 0; int i = 0; float p[4] = {.2f, .2f, .8f, .8f};
+                while (i < 4 && pp <= f[8].size()) {
+                    auto cp = f[8].find(',', pp);
+                    std::string tok = (cp == std::string::npos) ? f[8].substr(pp) : f[8].substr(pp, cp - pp);
+                    p[i++] = (float)atof(tok.c_str());
+                    if (cp == std::string::npos) break;
+                    pp = cp + 1;
+                }
+                st.gx1 = p[0]; st.gy1 = p[1]; st.gx2 = p[2]; st.gy2 = p[3];
+            }
+            if (f.size() > 9) st.mode = std::clamp(atoi(f[9].c_str()), 0, 2);
+            if (f.size() > 10) st.prSz = atoi(f[10].c_str()) != 0 ? 1 : 0;
+            if (f.size() > 11) st.prOp = atoi(f[11].c_str()) != 0 ? 1 : 0;
+            idx++;
+        }
+        if (pipe == std::string::npos) break;
+        pos = pipe + 1;
+    }
+    return true;
+}
+
+bool parseCurvesAttr(const std::string& attr, std::vector<FccCurve>& out) {
+    out.clear();
+    if (attr.empty()) return true;
+    size_t cpos = 0;
+    while (cpos < attr.size()) {
+        auto pipePos = attr.find('|', cpos);
+        std::string oneCurve = (pipePos == std::string::npos) ?
+            attr.substr(cpos) : attr.substr(cpos, pipePos - cpos);
+        bool isRect = false, isInverted = false, isOpen = false;
+        while (oneCurve.size() >= 2 && oneCurve[1] == ':' &&
+               (oneCurve[0] == 'R' || oneCurve[0] == 'I' || oneCurve[0] == 'O')) {
+            if (oneCurve[0] == 'R') isRect = true;
+            if (oneCurve[0] == 'I') isInverted = true;
+            if (oneCurve[0] == 'O') isOpen = true;
+            oneCurve = oneCurve.substr(2);
+        }
+        FccCurve c;
+        c.isRect = isRect; c.inverted = isInverted; c.open = isOpen;
+        std::string styleTok;
+        size_t ppos = 0;
+        while (ppos < oneCurve.size()) {
+            auto semiPos = oneCurve.find(';', ppos);
+            std::string ptStr = (semiPos == std::string::npos) ?
+                oneCurve.substr(ppos) : oneCurve.substr(ppos, semiPos - ppos);
+            auto commaPos = ptStr.find(',');
+            if (commaPos != std::string::npos) {
+                float px = (float)atof(ptStr.c_str());
+                float py = (float)atof(ptStr.c_str() + commaPos + 1);
+                c.xs.push_back(px);
+                c.ys.push_back(py);
+                float p = 1.f;
+                auto comma2 = ptStr.find(',', commaPos + 1);
+                if (comma2 != std::string::npos)
+                    p = (float)atof(ptStr.c_str() + comma2 + 1);
+                c.ps.push_back(p);
+            } else if (!ptStr.empty() && ptStr[0] == 'S' && styleTok.empty()) {
+                styleTok = ptStr;
+            }
+            if (semiPos == std::string::npos) break;
+            ppos = semiPos + 1;
+        }
+        // 闭合≥3 / 开曲≥2
+        if (c.xs.size() >= (isOpen ? size_t(2) : size_t(3))) {
+            if (!styleTok.empty()) {
+                // 解码 S token 样式到该曲线
+                std::string s = styleTok.substr(1);
+                for (auto& ch : s) {
+                    if (ch == '_') ch = ';';
+                    else if (ch == '-') ch = ',';
+                }
+                std::vector<std::string> f;
+                splitSemiLocal(s, f);
+                if (f.size() > 0) c.size = std::clamp((float)atof(f[0].c_str()), 0.f, 100.f);
+                if (f.size() > 1) c.hardness = std::clamp((float)atof(f[1].c_str()), 0.f, 1.f);
+                if (f.size() > 2) c.opacity = std::clamp((float)atof(f[2].c_str()), 0.f, 1.f);
+                if (f.size() > 3) c.shape = std::clamp(atoi(f[3].c_str()), 0, 3);
+                if (f.size() > 4) c.fill = atoi(f[4].c_str()) != 0 ? 1 : 0;
+                if (f.size() > 5) parseRgbalocal(f[5], c.line);
+                if (f.size() > 6) parseRgbalocal(f[6], c.c1);
+                if (f.size() > 7) parseRgbalocal(f[7], c.c2);
+                if (f.size() > 8) {
+                    size_t pp = 0; int i = 0; float p[4] = {.2f, .2f, .8f, .8f};
+                    while (i < 4 && pp <= f[8].size()) {
+                        auto cp = f[8].find(',', pp);
+                        std::string tok = (cp == std::string::npos) ? f[8].substr(pp) : f[8].substr(pp, cp - pp);
+                        p[i++] = (float)atof(tok.c_str());
+                        if (cp == std::string::npos) break;
+                        pp = cp + 1;
+                    }
+                    c.gx1 = p[0]; c.gy1 = p[1]; c.gx2 = p[2]; c.gy2 = p[3];
+                }
+                if (f.size() > 9) c.mode = std::clamp(atoi(f[9].c_str()), 0, 2);
+                if (f.size() > 10) c.prSz = atoi(f[10].c_str()) != 0 ? 1 : 0;
+                if (f.size() > 11) c.prOp = atoi(f[11].c_str()) != 0 ? 1 : 0;
+                c.styleTok = true;
+            }
+            out.push_back(std::move(c));
+        }
+        if (pipePos == std::string::npos) break;
+        cpos = pipePos + 1;
+    }
+    return true;
+}
+
+// ============================================================ 工程读写
+static std::string extractAttrLocal(const std::string& tag, const std::string& name) {
+    std::string key = name + "=\"";
+    auto pos = tag.find(key);
+    if (pos == std::string::npos) return "";
+    auto end = tag.find('\"', pos + key.size());
+    if (end == std::string::npos) return "";
+    return xmlUnescape(tag.substr(pos + key.size(), end - pos - key.size()));
+}
+
+static bool readFileBytes(const std::string& path, std::string& out) {
+    out.clear();
+#ifdef _WIN32
+    std::wstring wpath;
+    wpath.resize(MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0) - 1);
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), (int)wpath.size() + 1);
+    FILE* f = _wfopen(wpath.c_str(), L"rb");
+#else
+    FILE* f = fopen(path.c_str(), "rb");
+#endif
+    if (!f) return false;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    fclose(f);
+    return true;
+}
+
+static bool writeFileBytes(const std::string& path, const std::string& data) {
+#ifdef _WIN32
+    std::wstring wpath;
+    wpath.resize(MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0) - 1);
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), (int)wpath.size() + 1);
+    FILE* f = _wfopen(wpath.c_str(), L"wb");
+#else
+    FILE* f = fopen(path.c_str(), "wb");
+#endif
+    if (!f) return false;
+    if (!data.empty()) fwrite(data.data(), 1, data.size(), f);
+    fclose(f);
+    return true;
+}
+
+// .fcc 落盘: STORED ZIP(mimetype → data/layerN.png[+data/blank.png] → stack.xml → metadata.json)
+// 像素层全部画布尺寸(规避 Krita top-down 误判); 空 rgba 曲线层共享 blank 条目
+bool saveFccProject(const std::string& path, const FccProject& proj) {
+    if (proj.canvasW <= 0 || proj.canvasH <= 0 || proj.layers.empty()) return false;
+    std::vector<ZipEntry> entries;
+    // mimetype(必须第一个)
+    ZipEntry me;
+    me.name = "mimetype";
+    me.data = "image/x-fcp";
+    me.crc = crc32Calc(me.data.data(), me.data.size());
+    entries.push_back(std::move(me));
+    // 空白共享条目(曲线层像素: PNG alpha→eraseMask, 全透明)
+    std::string blankPng;
+    int layerIdx = 0;
+    bool needBlank = false;
+    for (const auto& l : proj.layers)
+        if (l.rgba.empty() && !l.curves.empty()) { needBlank = true; break; }
+    if (needBlank) {
+        blankPng = encodePngRgba(std::vector<uint8_t>((size_t)proj.canvasW * proj.canvasH * 4, 0),
+                                 proj.canvasW, proj.canvasH);
+    }
+    std::string stackXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    stackXml += "<image w=\"" + std::to_string(proj.canvasW) + "\" h=\"" + std::to_string(proj.canvasH) + "\"";
+    stackXml += " fcc_version=\"1\"";
+    stackXml += ">\n  <stack>\n";
+    for (const auto& l : proj.layers) {
+        std::string src;
+        if (!l.rgba.empty()) {
+            std::string png = encodePngRgba(l.rgba, proj.canvasW, proj.canvasH);
+            if (png.empty()) return false;
+            src = "data/layer" + std::to_string(layerIdx) + ".png";
+            ZipEntry e;
+            e.name = src;
+            e.data = std::move(png);
+            e.crc = crc32Calc(e.data.data(), e.data.size());
+            entries.push_back(std::move(e));
+            layerIdx++;
+        } else {
+            src = "data/blank.png";
+        }
+        stackXml += "    <layer src=\"" + src + "\" name=\"" + xmlEscape(l.name) + "\"";
+        stackXml += " fcc_type=\"" + l.type + "\"";
+        if (!l.visible) stackXml += " visibility=\"hidden\"";
+        stackXml += " fcc_locked=\"0\"";
+        stackXml += " fcc_layer_id=\"" + std::to_string(layerIdx + 1) + "\"";
+        if (!l.curves.empty()) {
+            std::string cs = encodeCurvesAttr(l.curves);
+            stackXml += " fcc_curves=\"" + cs + "\"";
+            if (l.vectorMode) stackXml += " fcc_vector=\"1\"";
+            stackXml += " fcc_vstyle=\"" + encodeVStyleAttr(l.curves) + "\"";
+        } else if (l.vectorMode) {
+            stackXml += " fcc_vector=\"1\"";
+        }
+        char ob[48];
+        snprintf(ob, sizeof ob, " opacity=\"%.6f\"", l.opacity);
+        stackXml += ob;
+        stackXml += " x=\"0\" y=\"0\"/>\n";
+    }
+    stackXml += "  </stack>\n</image>\n";
+    if (needBlank) {
+        ZipEntry be;
+        be.name = "data/blank.png";
+        be.data = std::move(blankPng);
+        be.crc = crc32Calc(be.data.data(), be.data.size());
+        entries.push_back(std::move(be));
+    }
+    {
+        ZipEntry se;
+        se.name = "stack.xml";
+        se.data = std::move(stackXml);
+        se.crc = crc32Calc(se.data.data(), se.data.size());
+        entries.push_back(std::move(se));
+    }
+    if (!proj.metadataJson.empty()) {
+        ZipEntry je;
+        je.name = "metadata.json";
+        je.data = proj.metadataJson;
+        je.crc = crc32Calc(je.data.data(), je.data.size());
+        entries.push_back(std::move(je));
+    }
+    std::string zip = buildZipStore(entries);
+    if (!writeFileBytes(path, zip)) return false;
+    // sidecar .fcc.json(主工程编辑保存时自动嵌入 metadata)
+    if (!proj.metadataJson.empty()) {
+        std::string base = path;
+        if (base.size() > 4 && base.compare(base.size() - 4, 4, ".fcc") == 0)
+            base = base.substr(0, base.size() - 4);
+        writeFileBytes(base + ".fcc.json", proj.metadataJson);
+    }
+    return true;
+}
+
+// PNG/WebP 尺寸探测(Krita top-down 检测用; AVIF 不探测=视画布尺寸, 记录限制)
+static bool probeImageSize(const std::string& bytes, int& w, int& h) {
+    w = h = 0;
+    if (bytes.size() >= 24 && !memcmp(bytes.data(), "\x89PNG", 4)) {
+        w = (int)(((uint32_t)(uint8_t)bytes[16] << 24) | ((uint32_t)(uint8_t)bytes[17] << 16) |
+                  ((uint32_t)(uint8_t)bytes[18] << 8) | (uint32_t)(uint8_t)bytes[19]);
+        h = (int)(((uint32_t)(uint8_t)bytes[20] << 24) | ((uint32_t)(uint8_t)bytes[21] << 16) |
+                  ((uint32_t)(uint8_t)bytes[22] << 8) | (uint32_t)(uint8_t)bytes[23]);
+        return w > 0 && h > 0;
+    }
+    if (bytes.size() >= 30 && !memcmp(bytes.data(), "RIFF", 4) &&
+        !memcmp(bytes.data() + 8, "WEBP", 4)) {
+        const uint8_t* vp = (const uint8_t*)bytes.data() + 12;
+        size_t left = bytes.size() - 12;
+        for (int guard = 0; guard < 4 && left >= 8; guard++) {
+            char tag[5] = {char(vp[0]), char(vp[1]), char(vp[2]), char(vp[3]), 0};
+            uint32_t sz = (uint32_t)vp[4] | ((uint32_t)vp[5] << 8) | ((uint32_t)vp[6] << 16);
+            const uint8_t* p = vp + 8;   // chunk payload 起点
+            if (!strcmp(tag, "VP8X") && sz >= 10 && left >= 18) {
+                // payload[4..6]=canvas w-1, [7..9]=h-1 (24bit LE)
+                uint32_t cw = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16);
+                uint32_t ch = (uint32_t)p[7] | ((uint32_t)p[8] << 8) | ((uint32_t)p[9] << 16);
+                w = (int)cw + 1; h = (int)ch + 1;
+                return w > 0 && h > 0;
+            }
+            if (!strcmp(tag, "VP8L") && sz >= 5 && left >= 13) {
+                if (p[0] != 0x2f) break;
+                uint32_t bits = (uint32_t)p[1] | ((uint32_t)p[2] << 8) |
+                                ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 24);
+                w = (int)((bits & 0x3FFF) + 1);
+                h = (int)(((bits >> 14) & 0x3FFF) + 1);
+                return w > 0 && h > 0;
+            }
+            if (!strcmp(tag, "VP8 ") && sz >= 10 && left >= 18) {
+                if (p[3] != 0x9d || p[4] != 0x01 || p[5] != 0x2a) break;
+                w = (int)(((uint32_t)p[6] | ((uint32_t)p[7] << 8)) & 0x3FFF);
+                h = (int)(((uint32_t)p[8] | ((uint32_t)p[9] << 8)) & 0x3FFF);
+                return w > 0 && h > 0;
+            }
+            size_t adv = 8 + sz + (sz & 1);  // RIFF 块偶对齐
+            if (adv > left) break;
+            vp += adv; left -= adv;
+        }
+    }
+    return false;
+}
+
+// 工程曲线读取(写回用): stack.xml + metadata.json, 零像素解码
+bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
+    out.layers.clear();
+    out.canvasW = out.canvasH = 0;
+    out.metadataJson.clear();
+    std::string bytes;
+    if (!readFileBytes(path, bytes)) return false;
+    std::string stackXml;
+    if (!readZipStore(bytes, "stack.xml", stackXml)) return false;
+    {
+        auto pos = stackXml.find("w=\"");
+        if (pos != std::string::npos) out.canvasW = atoi(stackXml.c_str() + pos + 3);
+        pos = stackXml.find("h=\"");
+        if (pos != std::string::npos) out.canvasH = atoi(stackXml.c_str() + pos + 3);
+    }
+    if (out.canvasW <= 0 || out.canvasH <= 0) return false;
+    // 第一遍: 收集层 + 尺寸探测(Krita top-down 检测, 镜像主工程)
+    struct RawL { std::string tag, src; };
+    std::vector<RawL> raws;
+    bool hasCropped = false;
+    {
+        size_t searchPos = 0;
+        while (true) {
+            auto layerPos = stackXml.find("<layer", searchPos);
+            if (layerPos == std::string::npos) break;
+            auto layerEnd = stackXml.find("/>", layerPos);
+            if (layerEnd == std::string::npos) break;
+            RawL rl;
+            rl.tag = stackXml.substr(layerPos, layerEnd - layerPos + 2);
+            rl.src = extractAttrLocal(rl.tag, "src");
+            searchPos = layerEnd + 2;
+            if (!rl.src.empty()) {
+                std::string ib;
+                if (readZipStore(bytes, rl.src, ib) && !ib.empty()) {
+                    int pw = 0, ph = 0;
+                    if (probeImageSize(ib, pw, ph) &&
+                        (pw != out.canvasW || ph != out.canvasH))
+                        hasCropped = true;
+                }
+            }
+            raws.push_back(std::move(rl));
+        }
+    }
+    // 第二遍: 属性 → FccLayerIn(曲线+样式)
+    std::vector<FccLayerIn> layers;
+    for (const auto& rl : raws) {
+        FccLayerIn li;
+        li.name = extractAttrLocal(rl.tag, "name");
+        li.type = extractAttrLocal(rl.tag, "fcc_type");
+        li.vectorMode = extractAttrLocal(rl.tag, "fcc_vector") == "1";
+        li.visible = extractAttrLocal(rl.tag, "visibility") != "hidden";
+        li.opacity = 1.f;
+        {
+            auto op = extractAttrLocal(rl.tag, "opacity");
+            if (!op.empty()) li.opacity = std::clamp((float)atof(op.c_str()), 0.f, 1.f);
+        }
+        std::string curvesAttr = extractAttrLocal(rl.tag, "fcc_curves");
+        if (curvesAttr.empty()) {
+            std::string blank;  // 无曲线仍保留层(normal 背景层)
+        } else {
+            parseCurvesAttr(curvesAttr, li.curves);
+            // 旧档回退: 无 S token 命中且 fcc_vstyle 非空 → 位置配对
+            bool anyTok = false;
+            for (const auto& c : li.curves) if (c.styleTok) { anyTok = true; break; }
+            if (!anyTok) {
+                std::string vattr = extractAttrLocal(rl.tag, "fcc_vstyle");
+                if (!vattr.empty()) parseVStyleAttr(vattr, li.curves);
+            }
+        }
+        layers.push_back(std::move(li));
+    }
+    // top-down(Krita) → 反转为 bottom-up
+    if (hasCropped) std::reverse(layers.begin(), layers.end());
+    out.layers = std::move(layers);
+    readZipStore(bytes, "metadata.json", out.metadataJson);
+    return true;
+}
+
+} // namespace pdffcc

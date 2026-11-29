@@ -26,7 +26,8 @@ endif()
 
 add_library(fcc_pdf_plugin SHARED
     src/pdf_plugin.cpp
-    src/pdf_system_integration.cpp)
+    src/pdf_system_integration.cpp
+    src/pdf_fcc_format.cpp)
 target_include_directories(fcc_pdf_plugin PRIVATE api "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_plugin PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 
@@ -75,4 +76,12 @@ if(FCC_BUILD_TEST)
     endif()
     # 依赖插件的运行时拷贝: 测试运行前确保 dll/pdfium.dll 可加载
     add_dependencies(fcc_pdf_test fcc_pdf_plugin)
+endif()
+
+# ---- 矢量格式层单测(纯格式编解码, 零 PDFium/宿主依赖): 直接编译源文件 ----
+add_executable(fcc_pdf_vecfmt_test test/test_pdf_vector.cpp src/pdf_fcc_format.cpp)
+target_include_directories(fcc_pdf_vecfmt_test PRIVATE src)
+if(MSVC)
+    target_compile_options(fcc_pdf_vecfmt_test PRIVATE /utf-8 /W1)
+    set_target_properties(fcc_pdf_vecfmt_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
