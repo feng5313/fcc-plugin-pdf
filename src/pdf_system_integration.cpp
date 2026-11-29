@@ -4,9 +4,10 @@
 // 风主指示: pdf 插件加载成功后, 插件自身负责添加系统文件类型支持,
 // 并支持系统缩略图创建和更新。
 //
-// 全部镜像主工程 (只读参考, 键结构与其完全一致):
+// 全部镜像主工程 (只读参考, 键结构与其一致):
 //   - src/file_association.cpp  writeProgIdTree/addShellExtensionInfoHKEY/
-//     addToOpenWithProgids/notifyShell/assocLockAcquire (Local\FccAssocSerialize)
+//     addToOpenWithProgids(FileExts+Classes 两处, #2934 补 Classes)/notifyShell/
+//     assocLockAcquire (Local\FccAssocSerialize)
 //   - src/shellext/fcc_thumb_ext.cpp DllRegisterServer 的每扩展名 4 键结构
 //     (IThumbnailProvider{E357FCCD} + IExtractImage{BB2E617C} 双契约键,
 //      挂 .ext\shellex 与 SystemFileAssociations\.ext\ShellEx)
@@ -189,15 +190,19 @@ static int regSetStrIfChanged(HKEY root, const wchar_t* path, const wchar_t* nam
     return res;
 }
 
-// OpenWithProgids: REG_NONE 无数据 (与主工程/PotPlayer/Windows 自身一致, 幂等只加不重写)
-// 注意: 主工程 getOpenWithProgidsPath = FileExts\.<ext>\OpenWithProgids — 带前导点!
-// 返回: 1=已写入, 0=已存在, -1=失败
-static int regAddOpenWithProgids(const wchar_t* extNoDot, const wchar_t* progId) {
-    std::wstring path = std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\"
-                                     L"Explorer\\FileExts\\.") +
-                        extNoDot + L"\\OpenWithProgids";
+// OpenWithProgids: REG_NONE 无数据 (与主工程 addToOpenWithProgids/PotPlayer/Windows 自身
+// 一致, 幂等只加不重写, 与他人残留值共存不删除)。
+// 两处位置 (#2934 补 Classes 缺口, 风主报告 #14884):
+//   ① FileExts\.<ext>\OpenWithProgids — 每用户"打开方式"列表 (主工程唯一写法,
+//      注意主工程 getOpenWithProgidsPath = FileExts\.<ext>\OpenWithProgids 带前导点)
+//   ② Software\Classes\.<ext>\OpenWithProgids — HKCR 合并视图可见的系统文档位置,
+//      Windows 自身/竞品残留(如 MSEdgePDF/QuarkHTM.pdf)均在此; 仅写 HKCU 不写
+//      HKLM — 与主工程同原则(HKLM 需管理员才能删, 用户不可控)
+// 返回: 1=已写入(任一处), 0=均已存在, -1=失败(任一处)
+static int regAddOpenWithProgidsAt(HKEY root, const std::wstring& path,
+                                   const wchar_t* progId) {
     HKEY k = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0,
+    if (RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0,
                         KEY_READ | KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return -1;
     DWORD type = 0;
@@ -210,6 +215,19 @@ static int regAddOpenWithProgids(const wchar_t* extNoDot, const wchar_t* progId)
     }
     RegCloseKey(k);
     return res;
+}
+
+static int regAddOpenWithProgids(const wchar_t* extNoDot, const wchar_t* progId) {
+    const std::wstring fileExts =
+        std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\"
+                     L"Explorer\\FileExts\\.") +
+        extNoDot + L"\\OpenWithProgids";
+    int r1 = regAddOpenWithProgidsAt(HKEY_CURRENT_USER, fileExts, progId);
+    const std::wstring classes =
+        std::wstring(L"Software\\Classes\\.") + extNoDot + L"\\OpenWithProgids";
+    int r2 = regAddOpenWithProgidsAt(HKEY_CURRENT_USER, classes, progId);
+    if (r1 < 0 || r2 < 0) return -1;
+    return (r1 > 0 || r2 > 0) ? 1 : 0;
 }
 
 // 查 HKLM 是否已有 FccThumb COM 服务器注册 (主工程 regsvr32 提升注册的地盘)
@@ -329,7 +347,8 @@ static void registerSystemIntegrationImpl() {
                regSetStrIfChanged(HKEY_CURRENT_USER, (L"Software\\Classes\\" + extDot).c_str(),
                                   nullptr, progId.c_str()),
                dirty, anyFail);
-    // ③ OpenWithProgids 加 fcc.pdf (进"打开方式"列表, REG_NONE 无数据)
+    // ③ OpenWithProgids 加 fcc.pdf (进"打开方式"列表, REG_NONE 无数据; FileExts +
+    //    HKCU Classes 两处 — #2934 补 Classes 位置)
     stepResult("OpenWithProgids",
                regAddOpenWithProgids(kExtNoDot, kProgId), dirty, anyFail);
 
