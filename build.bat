@@ -1,24 +1,26 @@
 @echo off
 rem ============================================================
 rem fcc_pdf_plugin build script
-rem Usage: build.bat [fcc-plugins-dir]  (default D:\work\fcc\build\Release\plugins)
-rem Output: <plugins-dir>\fcc_pdf_plugin.dll + pdfium.dll
+rem Usage: build.bat    (no arguments)
+rem Output: build\plugins\fcc_pdf_plugin.dll + pdfium.dll + LICENSE-pdfium.txt
+rem Test in fcc: Settings - Extensions tab - [Add Local Extension]
+rem   button - select this repo's build\plugins directory, restart fcc
 rem ============================================================
 setlocal
-set FCC_PLUGINS_DIR=%~1
-if "%FCC_PLUGINS_DIR%"=="" set FCC_PLUGINS_DIR=D:\work\fcc\build\Release\plugins
+cd /d %~dp0
 
 if not exist 3rd\pdfium\include\fpdfview.h (
     echo [!] PDFium not ready, run 3rd\fetch_pdfium.bat first
     exit /b 1
 )
 
-cmake -S . -B build -DFCC_PLUGINS_DIR="%FCC_PLUGINS_DIR%"
+cmake -S . -B build
 if errorlevel 1 exit /b 1
 
 cmake --build build --config Release
 if errorlevel 1 exit /b 1
 
 echo.
-echo build OK: %FCC_PLUGINS_DIR%\fcc_pdf_plugin.dll
+echo build OK: build\plugins\fcc_pdf_plugin.dll
+echo test: run fcc, Settings - Extensions - [Add Local Extension], pick build\plugins, restart fcc
 endlocal
