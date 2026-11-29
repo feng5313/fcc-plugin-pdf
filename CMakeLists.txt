@@ -27,7 +27,8 @@ endif()
 add_library(fcc_pdf_plugin SHARED
     src/pdf_plugin.cpp
     src/pdf_system_integration.cpp
-    src/pdf_fcc_format.cpp)
+    src/pdf_fcc_format.cpp
+    src/pdf_vector_extract.cpp)
 target_include_directories(fcc_pdf_plugin PRIVATE api "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_plugin PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 
@@ -84,4 +85,19 @@ target_include_directories(fcc_pdf_vecfmt_test PRIVATE src)
 if(MSVC)
     target_compile_options(fcc_pdf_vecfmt_test PRIVATE /utf-8 /W1)
     set_target_properties(fcc_pdf_vecfmt_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+# ---- PDF→fcc 矢量转换测试(链 PDFium) ----
+add_executable(fcc_pdf_extract_test test/test_pdf_vector_extract.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp)
+target_include_directories(fcc_pdf_extract_test PRIVATE src "${PDFIUM_DIR}/include")
+target_link_libraries(fcc_pdf_extract_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
+if(MSVC)
+    target_compile_options(fcc_pdf_extract_test PRIVATE /utf-8 /W1)
+    set_target_properties(fcc_pdf_extract_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
+    add_custom_command(TARGET fcc_pdf_extract_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFIUM_DIR}/bin/pdfium.dll" "$<TARGET_FILE_DIR:fcc_pdf_extract_test>")
 endif()
