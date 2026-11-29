@@ -22,7 +22,9 @@ if(NOT EXISTS "${PDFIUM_DIR}/include/fpdfview.h")
     message(FATAL_ERROR "PDFium 未就绪: ${PDFIUM_DIR}/include/fpdfview.h 不存在 (运行 3rd/fetch_pdfium.bat 下载)")
 endif()
 
-add_library(fcc_pdf_plugin SHARED src/pdf_plugin.cpp)
+add_library(fcc_pdf_plugin SHARED
+    src/pdf_plugin.cpp
+    src/pdf_system_integration.cpp)
 target_include_directories(fcc_pdf_plugin PRIVATE api "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_plugin PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 

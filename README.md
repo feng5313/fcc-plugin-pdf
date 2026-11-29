@@ -23,6 +23,7 @@
 ```
 api/fcc_plugin_api.h    插件 C ABI 头（复制自 fcc 主工程 v46）
 src/pdf_plugin.cpp      插件实现（渲染+翻页+页码角标）
+src/pdf_system_integration.cpp/h  系统级集成（.pdf 文件类型注册 + 资源管理器缩略图 shellex）
 3rd/pdfium/             PDFium 预编译包（bin/pdfium.dll + lib/pdfium.dll.lib + include/ + LICENSE）
 3rd/fetch_pdfium.bat    依赖获取脚本（可重现，直连失败自动走本地 SOCKS 代理）
 test/gen_test_pdf.py    生成 5 页测试 PDF（纯 Python 手写 PDF 字节）
@@ -61,6 +62,43 @@ build.bat D:\path\to\plugins        :: 自定义 fcc 插件目录
 - `update()` 每帧检测当前文件切换：离开 PDF 时自动清除 override 恢复正常显示
 - 已知编译坑：`WinSock2.h` 含 `#define s_host` 访问宏 → 插件静态变量命名避开 + `WIN32_LEAN_AND_MEAN` 瘦身 windows.h
 
+## 系统级集成 (#2929)
+
+风主指示：**pdf 插件加载成功后，插件自身负责添加系统文件类型支持，并支持系统缩略图
+创建和更新**。`pluginInit` 中 `register_format(".pdf")` 成功后自动执行
+（`pdfsys::registerSystemIntegration`），幂等、失败仅记日志绝不阻断插件加载：
+
+1. **文件类型注册**（仅 `HKCU\Software\Classes`，无需管理员，键结构与主工程
+   `file_association.cpp writeProgIdTree` 完全一致）：
+   - `fcc.pdf` ProgID 树：类型名（中文 UI「PDF 文件」）/ `DefaultIcon`=`fcc.exe,0` /
+     `shell\open\command`=`"fcc.exe" "%1"`（宿主 fcc.exe 路径运行时推导，每次加载
+     IfChanged 重写 → fcc.exe 移动后路径自动最新）
+   - `.pdf` 默认值 = `fcc.pdf`（值级覆盖，保留既有子键；**不写 UserChoice 不抢默认** —
+     用户默认应用由 Windows UserChoice 权威裁决）
+   - `FileExts\.pdf\OpenWithProgids` 加 `fcc.pdf`（REG_NONE，进「打开方式」列表）
+2. **系统缩略图**：`.pdf\shellex` 挂主工程 FccThumb.dll 现有 COM CLSID
+   `{4E8A2C71-…}`（**复用现有 COM，不新建 COM 服务器**），镜像其 DllRegisterServer
+   的每扩展名 4 键：IThumbnailProvider`{E357FCCD}` + IExtractImage`{BB2E617C}` 双
+   契约键 ×（`.ext\shellex` + `SystemFileAssociations\.ext\ShellEx`）。CLSID 的
+   InprocServer32：HKLM 已注册（主工程提升注册地盘）则只核对让路，否则按主工程
+   hklm=false 回退路径写 HKCU（含 ThreadingModel=Apartment + Approved）。
+3. **刷新与串行化**：有实际写入才 `SHChangeNotify(SHCNE_ASSOCCHANGED)`（避免每次
+   启动的 Explorer 关联刷新风暴）；写前抢主工程同名互斥 `Local\FccAssocSerialize`
+   （有界 2s + 泵消息，超时降级无锁直跑）。
+4. **失败安全/可观测**：每步结果进 fcc 日志（`[pdf-sys]` 前缀，`--log` 可见）；
+   环境变量 `FCC_PDF_SYSREG_DISABLE=1` 跳过全部注册（单元测试用，测试进程不是
+   fcc.exe，避免把测试进程路径写进关联）。
+
+实测证据（本机）：reg query 验证全部键值与路径正确、UserChoice=MSEdgePDF 及 Hash
+原样未动、二次启动日志「registry already up-to-date — no SHChangeNotify」幂等成立。
+
+**缩略图生成链路现状（如实说明）**：Explorer→FccThumb（已接管 .pdf，无扩展名门槛）
+→ 缓存 miss 时：fcc.exe 在运行则等主程序写缓存；不在运行则派生
+`fcc.exe --gen-thumb x.pdf`。实测该 CLI 普通图像分支不装载插件宿主
+（仅视频/音乐分支装载），`.pdf` 解码断链（退出码 1、无 .fcc_cache 产物；jpg 对照
+exit 0 正常出缓存）→ 修复方案（通用设计，零 pdf 字样，见事务 report 待父事务审批）：
+`thumb_gen_cli.cpp` 普通图像分支同样 `plugins().load(true)`，所有文件格式插件受益。
+
 ## 多页机制说明
 
 fcc 通用 file-format 插件 API（`decode_image`/`free_pixels` 是宿主唯一调用面）不提供多页导航
@@ -68,7 +106,7 @@ fcc 通用 file-format 插件 API（`decode_image`/`free_pixels` 是宿主唯一
 本插件通过宿主已有能力（keybind v5 / set_display_override v4 / draw_text_screen v8 / add_translation v14）
 在插件内实现完整翻页浏览，零主工程改动。
 
-## 已知限制（需主工程决策）
+## 已知限制（需主工程决策，须为通用改动）
 
 fcc 插件生态的既有模式：**扩展名的列表准入由主工程内建扩展表决定**（`image_list.cpp` 的
 `imageExtensions`/`videoExtensions`——`.webm`/`.avif` 均已内建），插件只负责解码。
@@ -76,9 +114,12 @@ fcc 插件生态的既有模式：**扩展名的列表准入由主工程内建�
 （mpv 插件加载耗时使注册延迟），导致**命令行/文件关联直接打开 .pdf 会“未找到图片”退出**。
 已运行实例中浏览（列表 addPluginFiles 补扫机制）正常。
 
-**最小主工程改动建议**（由父事务决策）：`imageExtensions[]` 增加 `".pdf"` 一行即可对齐
-webm/avif 的既有模式，命令行/关联打开即完整工作。插件加载后 `isPluginImageFormat` 动态查询
-同样生效，两者不冲突。
+**主工程配合需求（风主令 #2923 原则：主工程内禁止任何格式专属改动，只能通用 API）**：
+`ImageList::isImageFile` 静态表未命中时追加查询插件已注册格式
+（`PluginHost::findFileFormatPlugin(ext) != nullptr` 或 registeredExtensions），插件格式
+即可进入命令行/关联打开与浏览列表 —— 任意文件格式插件通用受益，零格式字样。
+缩略图 CLI 断链的通用修复见上文「系统级集成」节。两项均已写入事务 #2929 report
+待父事务审批，批准前不动主工程。
 
 ## 测试
 
@@ -91,7 +132,8 @@ D:\work\fcc-plugin-pdf\build\Release\fcc_pdf_test.exe   :: 独立单元测试（
 单元测试 15 项全过：导出/init/register_format(.pdf,cat=3)/can_handle 正反例/page_count=5/
 decode_image 1240x1754 + 像素验证（白底/黑边框/页码笔画）/extract_page 指定页+越界失败/
 create_thumbnail 181x256 精确等比/get_metadata JSON/翻页管线（连续翻页像素变化/越界忽略/
-切文件清 override）/shutdown。
+切文件清 override）/shutdown。测试自动设 `FCC_PDF_SYSREG_DISABLE=1`（系统级集成在测试
+进程内静默跳过，避免真实写注册表）。
 
 宿主集成验证（fcc 日志证据）：`Loaded: fcc_pdf_plugin [8] OK`、
 `Registered format: .pdf (cat=3)`、keybind 注册进宿主动作系统（/actions 可见

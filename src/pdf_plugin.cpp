@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include "../api/fcc_plugin_api.h"
+#include "pdf_system_integration.h"
 
 // windows.h 瘦身: 不引入 winsock (其 #define s_fccHost 等访问宏会污染标识符)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -362,7 +363,14 @@ bool pluginInit(const FccHostApi* host) {
         FPDF_InitLibrary();
         s_pdfiumInited = true;
     }
-    host->register_format(".pdf", 3);  // category 3 = document/archive
+    if (host->register_format(".pdf", 3)) {  // category 3 = document/archive
+        // (#2929 风主指示) 注册成功后插件自身负责系统级集成:
+        // .pdf 文件类型注册 + 资源管理器缩略图 shellex (幂等, 失败仅日志不阻断加载)
+        pdfsys::registerSystemIntegration(host);
+    } else {
+        host->log("[pdf] register_format(.pdf) rejected by host — skip system "
+                  "integration");
+    }
 
     // 多页翻页 (v5 keybind): PageDown/PageUp (左右方向键已被宿主用作文件导航)
     host->keybind_register_action("pdf_next_page", "PDF 下一页", "PDF",

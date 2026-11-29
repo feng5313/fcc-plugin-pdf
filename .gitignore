@@ -9,6 +9,9 @@ build_*/
 3rd/*.tgz
 3rd/pkg_list.txt
 
+# 测试运行期产物
+temp/
+
 # IDE
 .vs/
 .vscode/

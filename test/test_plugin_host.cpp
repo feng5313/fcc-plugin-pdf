@@ -110,6 +110,12 @@ int main(int argc, char** argv) {
 
     printf("== fcc_pdf_plugin 单元测试 ==\nPDF: %s\nDLL: %s\n\n", pdfPath, dllPath);
 
+    // (#2929) 系统级集成 kill-switch: 单元测试进程不是 fcc.exe, 禁止真实写注册表
+    // (否则会把测试进程路径写进 fcc.pdf 关联)。真实链路由 fcc.exe --log --exit-sec 5
+    // 实测验证。
+    _putenv("FCC_PDF_SYSREG_DISABLE=1");
+    printf("[stub] FCC_PDF_SYSREG_DISABLE=1 (system integration skipped in test)\n\n");
+
     HMODULE dll = nullptr;
     {
         // 插件依赖 pdfium.dll 与其同目录: 先把该目录加入搜索路径
