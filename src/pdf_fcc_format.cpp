@@ -118,12 +118,14 @@ static void deflateFixedHuff(const uint8_t* data, size_t size, std::string& out)
     bw.bit(0);
     size_t pos = 0;
     while (pos < size) {
-        // 统计零游程(含当前字节, 无上限 — 258 码分段消化)
-        size_t z = 0;
-        while (pos + z < size && data[pos + z] == 0) z++;
+        // 统计同值游程(含当前字节; dist=1 匹配对任意重复字节有效 — 白底/纯色区同样压缩)
+        uint8_t v = data[pos];
+        size_t z = 1;
+        while (pos + z < size && data[pos + z] == v) z++;
         if (z >= 4) {
-            // 首 literal 0 保证 dist=1 引用合法(前一字节存在于输出流且为 0)
-            bw.codeMSB(0x30, 8);  // literal 0
+            // 首 literal v 保证 dist=1 引用合法(前一字节存在于输出流且为 v)
+            bw.codeMSB(v < 144 ? (uint32_t)(0x30 + v) : (uint32_t)(0x190 + v - 144),
+                       v < 144 ? 8 : 9);
             pos++;
             z--;
             while (z >= 258) { bw.codeMSB(0xC5, 8); bw.codeMSB(0, 5); z -= 258; pos += 258; }
@@ -133,7 +135,11 @@ static void deflateFixedHuff(const uint8_t* data, size_t size, std::string& out)
                 bw.codeMSB(0, 5);                // dist 1
                 z -= take; pos += take;
             }
-            while (z > 0) { bw.codeMSB(0x30, 8); z--; pos++; }  // 尾部 <3 零当 literal
+            while (z > 0) {
+                bw.codeMSB(v < 144 ? (uint32_t)(0x30 + v) : (uint32_t)(0x190 + v - 144),
+                           v < 144 ? 8 : 9);
+                z--; pos++;
+            }
         } else {
             // literal: 0-143→8bit(0x30+v); 144-255→9bit(0x190+v-144)
             uint32_t b = data[pos];
@@ -718,12 +724,28 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
     }
     std::string zip = buildZipStore(entries);
     if (!writeFileBytes(path, zip)) return false;
-    // sidecar .fcc.json(主工程编辑保存时自动嵌入 metadata)
+    // sidecar {dir}/.fcc_cache/{完整文件名含扩展}.fcc.json(镜像主工程
+    // readSidecarFccJson: fname 含 .fcc 扩展); 编辑保存时自动嵌回 metadata
+    // → 写回钩子读 fcc_edit_source
     if (!proj.metadataJson.empty()) {
-        std::string base = path;
-        if (base.size() > 4 && base.compare(base.size() - 4, 4, ".fcc") == 0)
-            base = base.substr(0, base.size() - 4);
-        writeFileBytes(base + ".fcc.json", proj.metadataJson);
+        std::string dir;
+        std::string fname = path;
+        auto slash = path.find_last_of("/\\");
+        if (slash != std::string::npos) {
+            dir = path.substr(0, slash);
+            fname = path.substr(slash + 1);
+        }
+        std::string sidecarDir = (dir.empty() ? ".fcc_cache" : dir + "/.fcc_cache");
+#ifdef _WIN32
+        {
+            // 目录创建(UTF-8 转宽)
+            std::wstring ws;
+            ws.resize(MultiByteToWideChar(CP_UTF8, 0, sidecarDir.c_str(), -1, nullptr, 0) - 1);
+            MultiByteToWideChar(CP_UTF8, 0, sidecarDir.c_str(), -1, ws.data(), (int)ws.size() + 1);
+            CreateDirectoryW(ws.c_str(), nullptr);  // 已存在=ERROR_ALREADY_EXISTS, 无害
+        }
+#endif
+        writeFileBytes(sidecarDir + "/" + fname + ".fcc.json", proj.metadataJson);
     }
     return true;
 }

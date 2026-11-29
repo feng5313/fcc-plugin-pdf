@@ -286,16 +286,16 @@ static void testProjectRoundtrip() {
         CHECK(in.layers[2].curves[0].line[2] == 255, "in open style color");
         CHECK(feq(in.layers[2].opacity, 0.75f), "in layer opacity");
     }
-    // sidecar(宽路径检测, 避免中文窄路径误判)
-    std::string sidecar = fccPath.substr(0, fccPath.size() - 4) + ".fcc.json";
+    // sidecar(宽路径检测) — 主工程约定 {dir}/.fcc_cache/{完整名含扩展}.fcc.json
     {
+        std::string sidecar = (tmp / ".fcc_cache" / "工程 v1.fcc.fcc.json").string();
 #ifdef _WIN32
         std::wstring ws;
         ws.resize(MultiByteToWideChar(CP_UTF8, 0, sidecar.c_str(), -1, nullptr, 0) - 1);
         MultiByteToWideChar(CP_UTF8, 0, sidecar.c_str(), -1, ws.data(), (int)ws.size() + 1);
-        CHECK(std::filesystem::exists(ws), "sidecar exists");
+        CHECK(std::filesystem::exists(ws), "sidecar exists (.fcc_cache)");
 #else
-        CHECK(std::filesystem::exists(sidecar), "sidecar exists");
+        CHECK(std::filesystem::exists(sidecar), "sidecar exists (.fcc_cache)");
 #endif
     }
     // 空层工程拒绝
