@@ -36,17 +36,22 @@ const char* makeEditProject(const char* sourcePath) {
     std::lock_guard<std::mutex> lk(s_bridgeMutex);
     s_projectBuf[0] = '\0';
     int page = s_curPage;
-    // 工程路径: 源同目录 <stem>_pageN.fcc
+    // 工程路径: 源目录 .fcc_cache\<stem>_pageN.fcc (与宿主编辑缓存目录惯例一致,
+    // 不在源目录留可见文件); 目录不可写/创建失败 → %TEMP% 回退
     std::filesystem::path src(sourcePath);
     std::error_code ec;
     auto dir = src.parent_path();
     auto stem = src.stem().string();
-    std::filesystem::path proj = dir / (stem + "_page" + std::to_string(page) + ".fcc");
-    // 源目录不可写 → %TEMP% 回退
-    bool dirWritable = std::filesystem::exists(dir, ec);
-    if (dirWritable) {
-        // 探测: 工程路径可创建(临时文件写删)
-        auto probe = dir / ".fcc_probe.tmp";
+    auto cacheDir = dir / ".fcc_cache";
+    std::filesystem::path proj;
+    bool cacheOk = std::filesystem::exists(dir, ec);
+    if (cacheOk) {
+        std::filesystem::create_directories(cacheDir, ec);
+        if (ec) cacheOk = false;
+    }
+    if (cacheOk) {
+        // 探测: 缓存目录可写(临时文件写删)
+        auto probe = cacheDir / ".fcc_probe.tmp";
         FILE* f = nullptr;
 #ifdef _WIN32
         std::wstring wp(probe.wstring());
@@ -54,10 +59,12 @@ const char* makeEditProject(const char* sourcePath) {
 #else
         f = fopen(probe.string().c_str(), "wb");
 #endif
-        if (!f) dirWritable = false;
+        if (!f) cacheOk = false;
         else { fclose(f); std::filesystem::remove(probe, ec); }
     }
-    if (!dirWritable) {
+    if (cacheOk) {
+        proj = cacheDir / (stem + "_page" + std::to_string(page) + ".fcc");
+    } else {
         auto tmp = std::filesystem::temp_directory_path(ec);
         if (ec) return nullptr;
         proj = tmp / (stem + "_page" + std::to_string(page) + ".fcc");
