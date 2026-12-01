@@ -264,8 +264,10 @@ static void testProjectRoundtrip() {
     CHECK(stackXml.find("fcc_type=\"normal\"") != std::string::npos, "normal layer type");
     CHECK(stackXml.find("fcc_type=\"curve\"") != std::string::npos, "curve layer type");
     CHECK(stackXml.find("fcc_vector=\"1\"") != std::string::npos, "vector mode flag");
-    CHECK(stackXml.find("R:0.100000,0.100000") != std::string::npos, "rect curve encoded");
-    CHECK(stackXml.find("O:0.200000") != std::string::npos, "open curve encoded");
+    // (#2944 %.9g) 坐标以 float 无损十进制串输出(0.1f→"0.1"), 断言只看是否
+    // 存在曲线属性; 值正确性由下方重读精确比较(无损往返判据)保证。
+    CHECK(stackXml.find("R:0.1") != std::string::npos, "rect curve encoded");
+    CHECK(stackXml.find("O:0.2") != std::string::npos, "open curve encoded");
     CHECK(stackXml.find("data/blank.png") != std::string::npos, "shared blank src");
     CHECK(stackXml.find("opacity=\"0.750000\"") != std::string::npos, "opacity attr");
     CHECK(bytes.find("image/x-fcp") != std::string::npos, "mimetype first");
@@ -285,6 +287,14 @@ static void testProjectRoundtrip() {
         CHECK(feq(in.layers[2].curves[0].size, 3.f, 1e-3f), "in open style size");
         CHECK(in.layers[2].curves[0].line[2] == 255, "in open style color");
         CHECK(feq(in.layers[2].opacity, 0.75f), "in layer opacity");
+        // (#2944 %.9g) float 坐标无损往返判据: 逐点精确相等(非容差)。
+        // 外层括号保护 initializer_list 逗号, 避免 CHECK 宏参数分裂。
+        CHECK((in.layers[1].curves[0].xs == std::vector<float>{0.1f, 0.9f, 0.9f, 0.1f} &&
+               in.layers[1].curves[0].ys == std::vector<float>{0.1f, 0.1f, 0.9f, 0.9f}),
+              "rect anchors bit-exact roundtrip (%.9g)");
+        CHECK((in.layers[2].curves[0].xs == std::vector<float>{0.2f, 0.5f, 0.8f} &&
+               in.layers[2].curves[0].ys == std::vector<float>{0.5f, 0.2f, 0.5f}),
+              "open anchors bit-exact roundtrip (%.9g)");
     }
     // sidecar(宽路径检测) — 主工程约定 {dir}/.fcc_cache/{完整名含扩展}.fcc.json
     {

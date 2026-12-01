@@ -20,6 +20,7 @@
 #include "pdf_system_integration.h"
 #include "pdf_edit_bridge.h"
 #include "pdf_vector_extract.h"
+#include "pdf_vec_internal.h"
 
 // windows.h 瘦身: 不引入 winsock (其 #define s_fccHost 等访问宏会污染标识符)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -306,33 +307,14 @@ void onKeybindPage(const char* action_id, void* /*userdata*/) {
     requestPageRender(s_curSource, next);
 }
 
-// (#2933) 宿主导航事件(FCC_EVENT_NAVIGATE): 当前文件为多页 PDF 时
-// 优先在文档内翻页并接管导航; 末页/首页边界返回 false 放行宿主切换
-// 文件(与宿主目录循环浏览语义一致: 翻完整本接下一文件)。非 PDF/单页
-// 返回 false 零干预。主线程同步回调: 只投递渲染任务(异步出图),
-// 禁止调用宿主导航 API(防递归)。
+// (#2933→v49重构) 宿主导航事件(FCC_EVENT_NAVIGATE): 多页文件已由宿主
+// 列表逐页虚拟条目原生导航(键盘/信息栏/右键菜单/循环列表全链生效),
+// 插件不再接管翻页 — 一律放行(返回 false)。保留订阅仅作未来扩展点。
 bool onHostInputEvent(int event_type, int key, int /*x*/, int /*y*/,
                       int /*mods*/, void* /*userdata*/) {
+    (void)key;
     if (event_type != FCC_EVENT_NAVIGATE) return false;
-    if (s_curSource.empty() || s_pageCount <= 1) return false;
-    const int cur = s_logicalPage.load();
-    int target = -1;
-    switch (key) {
-        case 1: case 2:   target = cur + 1;        break;  // next_image / page_down
-        case -1: case -2: target = cur - 1;        break;  // prev_image / page_up
-        case 3:           target = s_pageCount - 1; break;  // last_image
-        case -3:          target = 0;              break;  // first_image
-        default:          return false;
-    }
-    if (target < 0 || target >= s_pageCount) return false;  // 边界: 放行切文件
-    if (target != cur) {
-        s_logicalPage.store(target);
-        requestPageRender(s_curSource, target);
-        if (s_fccHost)
-            s_fccHost->log("[pdf] nav override: nav=%d -> page %d/%d (async)", key,
-                           target + 1, s_pageCount);
-    }
-    return true;  // 已接管(渲染异常保持当前页, 不放行误切文件)
+    return false;  // 列表逐页条目模式: 导航全由宿主原生完成
 }
 
 // 页码角标 (ui_register_draw 回调, 每帧)
@@ -371,17 +353,24 @@ void pluginUpdate(double /*curTime*/) {
         s_pageCount = 0;
         return;
     }
-    const char* dot = strrchr(cur, '.');
+    // 虚拟页条目 source 串带 "#pN" 页键: 剥后缀取物理路径判断格式
+    // (列表逐页条目模式下导航由宿主原生完成, 插件仅跟踪文件切换清 override)
+    std::string curPhys(cur);
+    {
+        auto hp = curPhys.find("#p");
+        if (hp != std::string::npos) curPhys.resize(hp);
+    }
+    const char* dot = strrchr(curPhys.c_str(), '.');
     const bool isPdf = dot && _stricmp(dot, ".pdf") == 0;
     if (isPdf) {
-        if (s_curSource != cur) {  // 打开新 PDF: 清旧页 override, 页码回首页
+        if (s_curSource != curPhys) {  // 打开新 PDF: 清旧页 override, 页码回首页
             invalidatePagePipeline();
             clearOverrideIfActive();
-            s_curSource = cur;
+            s_curSource = curPhys;
             s_curPage = 0;
             s_logicalPage.store(0);
             pdfbridge::setCurrentPage(0);  // 编辑桥同步首页
-            loadPageCount(cur);
+            loadPageCount(curPhys.c_str());
         } else {
             harvestPageResult();  // 收割后台页渲染结果 → 推送 override
         }
@@ -397,6 +386,20 @@ void pluginUpdate(double /*curTime*/) {
 
 // ---------- FccFileFormatPluginFuncs ----------
 
+// 拆虚拟页条目键: "path#pN"(N=0-based页号) → 物理路径+页号; 无后缀页=-1。
+// 宿主多页列表的条目 source 串带页键, 所有文件入口统一先拆。
+static void splitPageKey(const char* pathKey, std::string& outReal, int& outPage) {
+    outReal.clear();
+    outPage = -1;
+    if (!pathKey) return;
+    outReal = pathKey;
+    auto hp = outReal.find("#p");
+    if (hp != std::string::npos) {
+        outPage = atoi(outReal.c_str() + hp + 2);
+        outReal.resize(hp);
+    }
+}
+
 bool ffCanHandle(const char* ext) {
     return ext && _stricmp(ext, ".pdf") == 0;
 }
@@ -405,13 +408,17 @@ bool ffDecodeImage(const char* path, uint8_t** outPixels,
                    int* outW, int* outH, int* outOrigW, int* outOrigH) {
     if (!path || !outPixels || !outW || !outH) return false;
     *outPixels = nullptr;
+    std::string real;
+    int page;
+    splitPageKey(path, real, page);
+    if (page < 0) page = 0;  // 无页键=物理条目=首页
     std::vector<uint8_t> buf;
-    if (!readFileAll(path, buf)) {
-        if (s_fccHost) s_fccHost->log("[pdf] 文件读取失败: %s", path);
+    if (!readFileAll(real.c_str(), buf)) {
+        if (s_fccHost) s_fccHost->log("[pdf] 文件读取失败: %s", real.c_str());
         return false;
     }
     std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-    uint8_t* px = renderPdfPageEx(buf.data(), (int)buf.size(), 0, kDecodeDpi, 0, outW, outH);
+    uint8_t* px = renderPdfPageEx(buf.data(), (int)buf.size(), page, kDecodeDpi, 0, outW, outH);
     if (!px) return false;
     *outPixels = px;
     if (outOrigW) *outOrigW = *outW;  // PDF 矢量无固有像素尺寸, 原始尺寸=渲染尺寸
@@ -427,10 +434,14 @@ bool ffCreateThumbnail(const char* path, uint8_t** outPixels,
                        int* outW, int* outH, int maxDim) {
     if (!path || !outPixels || !outW || !outH || maxDim <= 0) return false;
     *outPixels = nullptr;
+    std::string real;
+    int page;
+    splitPageKey(path, real, page);
+    if (page < 0) page = 0;  // 无页键条目缩略图=首页
     std::vector<uint8_t> buf;
-    if (!readFileAll(path, buf)) return false;
+    if (!readFileAll(real.c_str(), buf)) return false;
     std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-    uint8_t* px = renderPdfPageEx(buf.data(), (int)buf.size(), 0, 72.0, maxDim, outW, outH);
+    uint8_t* px = renderPdfPageEx(buf.data(), (int)buf.size(), page, 72.0, maxDim, outW, outH);
     if (!px) return false;
     *outPixels = px;
     return true;
@@ -439,8 +450,11 @@ bool ffCreateThumbnail(const char* path, uint8_t** outPixels,
 bool ffGetMetadata(const char* path, char* outBuf, int outBufSize) {
     if (!path || !outBuf || outBufSize <= 0) return false;
     outBuf[0] = '\0';
+    std::string real;
+    int pageIgnored;
+    splitPageKey(path, real, pageIgnored);
     std::vector<uint8_t> buf;
-    if (!readFileAll(path, buf)) return false;
+    if (!readFileAll(real.c_str(), buf)) return false;
     std::lock_guard<std::mutex> lk(s_pdfiumMutex);
     FPDF_DOCUMENT doc = FPDF_LoadMemDocument(buf.data(), (int)buf.size(), nullptr);
     if (!doc) return false;
@@ -462,8 +476,12 @@ bool ffGetMetadata(const char* path, char* outBuf, int outBufSize) {
 
 int ffPageCount(const char* path) {
     if (!path) return 0;
+    if (s_fccHost) s_fccHost->log("[pdf][pg] ffPageCount called: %s", path);
+    std::string real;
+    int pageIgnored;
+    splitPageKey(path, real, pageIgnored);
     std::vector<uint8_t> buf;
-    if (!readFileAll(path, buf)) return 0;
+    if (!readFileAll(real.c_str(), buf)) return 0;
     std::lock_guard<std::mutex> lk(s_pdfiumMutex);
     FPDF_DOCUMENT doc = FPDF_LoadMemDocument(buf.data(), (int)buf.size(), nullptr);
     if (!doc) return 0;

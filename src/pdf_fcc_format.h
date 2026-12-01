@@ -46,16 +46,43 @@ bool parseCurvesAttr(const std::string& attr, std::vector<FccCurve>& out);
 // 解析 fcc_vstyle 属性串(位置配对填充 out[i], 不足项保留默认)
 bool parseVStyleAttr(const std::string& attr, std::vector<FccCurve>& out);
 
+// ---------------------------------------------------------------- (#2944) 写回保真签名
+// 曲线量化签名: 坐标×1e4 / 线宽×100 等量化取整 — 免疫 float 往返噪声
+// (写回重建对象 → 重新提取 → hash 稳定 = 幂等匹配依据)
+// (页签名声明在下方: 依赖 FccLayerIn/FccLayer 完整定义)
+uint64_t fccCurveQuantHash(const FccCurve& c);
+// 多曲线联合签名(保持顺序)
+uint64_t fccCurvesQuantHash(const std::vector<FccCurve>& cs);
+
 // ---------------------------------------------------------------- fcc 图层/工程
+// (#2944图像层) 图像层 = PDF 页内 IMAGE 对象的独立像素层:
+//   image=true, 像素=原生位图(w/h), 摆放=画布 px(入口页画布基准) offX/offY +
+//   scaleX/scaleY(显示/原生比) + rotation; imgHash=提取基线 hash(像素⊕矩阵量化,
+//   hex); imgBase* = 提取时摆放基线(与当前摆放比对 → 检测移动/缩放);
+//   imgMat="a,b,c,d,e,f" 原页矩阵(PDF pt 空间, 重建锚); imgEdited=宿主像素被改标记。
 struct FccLayer {
     std::string name;        // UTF-8
-    std::string type;        // "normal" | "curve"
+    std::string type;        // "normal" | "curve" | (#2947)"text"
+    int page = -1;           // (#2944) 页面归宿(0-based PDF 页号); -1=未标注(写回按 metadata pdf_page)
     bool vectorMode = false; // fcc_vector="1"
     bool visible = true;
     float opacity = 1.f;
-    int w = 0, h = 0;        // 像素尺寸(=画布)
+    int w = 0, h = 0;        // 像素尺寸(曲线/bg 层=画布, 图像层=原生位图)
     std::vector<uint8_t> rgba;          // 像素(RGBA8), 空则不写像素条目
     std::vector<FccCurve> curves;       // type="curve" 时有效
+    // (#2944图像层) 摆放几何与自有标记
+    double offX = 0, offY = 0;   // fcc 图层偏移(画布 px)
+    double scaleX = 1, scaleY = 1;
+    double rotation = 0;         // 度(显示近似)
+    bool image = false;          // fcc_img="1"
+    bool imgEdited = false;      // fcc_img_edit="1"(宿主像素被改 → 写回重建)
+    std::string imgHash;         // fcc_img_h: 基线 hash hex(空=手工层无基线)
+    double imgBaseOffX = 0, imgBaseOffY = 0;   // fcc_img_bbox: 基线摆放
+    double imgBaseScaleX = 1, imgBaseScaleY = 1;
+    std::string imgMat;          // fcc_img_m: "a,b,c,d,e,f" 原页矩阵(pt)
+    // (#2947文本层) 文本框集合(fcc_textboxes 属性串, pdftxt::encodeTextBoxesAttr;
+    // type="text"; 串内字段已量化 → 页签名可直接对串字节 hash)
+    std::string textboxes;
 };
 
 struct FccProject {
@@ -68,19 +95,40 @@ struct FccProject {
 // 成功后同目录写 sidecar "<工程名>.fcc.json"(主工程保存时自动嵌入 metadata)
 bool saveFccProject(const std::string& path, const FccProject& proj);
 
-// 工程读取(写回用: 只解析 stack.xml 曲线/图层/元数据, 不解码像素)
+// 工程读取(写回用): 解析 stack.xml 曲线/图层/元数据; 像素条目按需解码(不预解)
 struct FccLayerIn {
     std::string name, type;
+    int page = -1;           // (#2944) fcc_page 页归宿(0-based); 属性缺失=-1
     bool vectorMode = false, visible = true;
     float opacity = 1.f;
     std::vector<FccCurve> curves;
+    // (#2944图像层) 摆放与自有标记(fcc_img*; 非图像层全默认)
+    double offX = 0, offY = 0, scaleX = 1, scaleY = 1, rotation = 0;
+    bool image = false, imgEdited = false;
+    std::string imgHash, imgMat;
+    double imgBaseOffX = 0, imgBaseOffY = 0, imgBaseScaleX = 1, imgBaseScaleY = 1;
+    std::string src;         // 像素条目名(data/layerN.{png|webp|avif}), 空=无像素
+    std::string textboxes;   // (#2947) fcc_textboxes 文本层内容串
 };
+
+
 struct FccProjectIn {
     int canvasW = 0, canvasH = 0;
     std::string metadataJson;
     std::vector<FccLayerIn> layers;     // 底→顶
 };
 bool loadFccProjectCurves(const std::string& path, FccProjectIn& out);
+
+// ---------------------------------------------------------------- (#2944) 页签名(写回基线)
+// 页签名: 该页全部 curve 层(底→顶序)的 visible/opacity/曲线串联合 —
+// bg 位图层(派生数据)不参与; 与 metadata 基线相等 = 页未被编辑(写回跳过)
+uint64_t fccPageSigFromLayers(const std::vector<FccLayerIn>& layers);
+uint64_t fccPageSigFromLayers(const std::vector<FccLayer>& layers);
+// (#2944 写回) 指针视图版: 分组后 vector<const FccLayerIn*> / (提取侧基线)FccLayer*
+uint64_t fccPageSigFromLayers(const std::vector<const FccLayerIn*>& layers);
+uint64_t fccPageSigFromLayers(const std::vector<const FccLayer*>& layers);
+// 16 进制(小写) — metadata 存储形式
+std::string sigToHex(uint64_t v);
 
 // ---------------------------------------------------------------- 底层编码
 // PNG(无压缩 zlib stored block, 8bit RGBA) — 主工程读取侧 stb 全支持
@@ -90,6 +138,8 @@ struct ZipEntry { std::string name; std::string data; uint32_t crc = 0; };
 std::string buildZipStore(const std::vector<ZipEntry>& entries);
 // STORED ZIP 条目读取(name 精确匹配)
 bool readZipStore(const std::string& bytes, const std::string& name, std::string& out);
+// (#2944 写回基线更新) STORED ZIP 全条目枚举提取(条目重打包用)
+bool readZipStoreAll(const std::string& bytes, std::vector<ZipEntry>& out);
 
 // 校验和
 uint32_t crc32Calc(const void* data, size_t size);

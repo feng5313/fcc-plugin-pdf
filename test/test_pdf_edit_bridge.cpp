@@ -1,10 +1,13 @@
 // test_pdf_edit_bridge.cpp — v47 编辑桥集成测试
-// makeEditProject: 当前页→工程落盘(源同目录 _pageN.fcc)→静态缓冲
-// saveBackToSource: 模式从工程 metadata fcc_writeback_mode 解析
+// makeEditProject: (#2944) 全页提取→单一工程落盘(源同目录 .fcc_cache/<stem>.fcc)→静态缓冲
+// saveBackToSource: 模式从工程 metadata fcc_writeback_mode 解析; 按图层 page 分发回各页
+#define NOMINMAX   // fpdfview 头链引入 windows.h: 屏蔽 min/max 宏污染 std::max
 #include "../src/pdf_edit_bridge.h"
 #include "../src/pdf_vector_extract.h"
 #include "../src/pdf_fcc_format.h"
+#include "../3rd/pdfium/include/fpdf_edit.h"   // (#2947) 页对象类型计数(TEXT 保留断言)
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -18,6 +21,12 @@ static int g_fail = 0, g_pass = 0;
     else { g_fail++; printf("[FAIL] %s (line %d)\n", msg, __LINE__); } \
 } while (0)
 
+// "P{n+1} "页 id 前缀与 layer.page 归宿一致(自动命名要求)
+static bool nameMatchesPage(const std::string& name, int page) {
+    std::string pfx = "P" + std::to_string(page + 1) + " ";
+    return page >= 0 && name.compare(0, pfx.size(), pfx) == 0;
+}
+
 int main() {
     printf("=== pdf_edit_bridge 单测 ===\n");
     std::filesystem::path tmp = std::filesystem::temp_directory_path() / "fcc_bridge";
@@ -28,68 +37,229 @@ int main() {
     std::filesystem::copy_file("test_vector.pdf", pdf, ec);
     if (ec) { printf("[SKIP] test_vector.pdf 缺失\n"); return 2; }
 
-    // ---- makeEditProject ----
+    // ---- makeEditProject(全页工程) ----
     setCurrentPage(0);
     const char* p1 = makeEditProject(pdf.c_str());
     CHECK(p1 && *p1, "makeEditProject returns path");
-    if (p1) {
-        std::string proj(p1);
+    // 静态缓冲语义: 调用方必须立即拷贝(后续调用覆盖缓冲) — 测试同样先拷贝
+    std::string proj1 = p1 ? std::string(p1) : std::string();
+    if (!proj1.empty()) {
+        const std::string& proj = proj1;
         printf("  [info] project = %s\n", proj.c_str());
-        auto expect = (tmp / "bridge_doc_page0.fcc").string();
-        CHECK(proj == expect, "project path convention");
+        auto expect = (tmp / ".fcc_cache" / "bridge_doc.fcc").string();
+        CHECK(proj == expect, "project path convention (single project per pdf)");
         CHECK(std::filesystem::exists(proj), "project file exists");
-        // 工程内容: 3 层(背景+填充+描边)
         FccProjectIn in;
         CHECK(pdffcc::loadFccProjectCurves(proj, in), "reload project");
-        CHECK(in.layers.size() == 3, "3 layers");
-        CHECK(in.layers[1].curves.size() == 4, "fill curves");
-        CHECK(in.layers[2].curves.size() == 5, "stroke curves");
+        // (#2944 z序/#2947 文本层) entry 页: [底层矢量(填充+描边混合)][PDF背景(透明)][文本层...]
+        size_t nCurve = 0, nBg = 0, nText = 0;
+        int curveIdx = -1;
+        bool bgNamed = false;
+        for (size_t i = 0; i < in.layers.size(); i++) {
+            const auto& l = in.layers[i];
+            if (l.type == "curve") { nCurve++; if (curveIdx < 0) curveIdx = (int)i; }
+            else if (l.type == "text") nText++;
+            else if (!l.image) { nBg++; if (l.name == "P1 PDF 背景") bgNamed = true; }
+        }
+        CHECK(nCurve == 1 && nBg == 1 && nText >= 1,
+              "under-vector + transparent bg + text layers (#2947)");
+        size_t fillN = 0, strokeN = 0;
+        if (curveIdx >= 0) {
+            for (const auto& c : in.layers[curveIdx].curves) (c.fill ? fillN : strokeN)++;
+            CHECK(in.layers[curveIdx].name == "P1 底层矢量", "under layer name");
+        }
+        CHECK(bgNamed, "bg layer name");
+        CHECK(fillN == 4, "fill curves");
+        CHECK(strokeN == 5, "stroke curves");
         CHECK(in.metadataJson.find("fcc_edit_source") != std::string::npos, "edit source key");
+        // (#2944) 页归宿标注 + 命名含页 id
+        bool allTagged = true, allNamed = true;
+        for (const auto& l : in.layers) {
+            if (l.page < 0) allTagged = false;
+            if (!nameMatchesPage(l.name, l.page)) allNamed = false;
+        }
+        CHECK(allTagged, "every layer carries page attribution");
+        CHECK(allNamed, "every layer name carries P{n} prefix");
+        CHECK(in.metadataJson.find("\"pdf_all_pages\":1") != std::string::npos,
+              "metadata marks all-page project");
+        CHECK(in.metadataJson.find("\"pdf_pages\"") != std::string::npos,
+              "metadata carries per-page geometry table");
     }
     // 静态缓冲稳定性(立即拷贝语义)
     setCurrentPage(0);
     const char* p2 = makeEditProject(pdf.c_str());
-    CHECK(p2 && std::string(p2) == std::string(p1 ? p1 : ""), "static buffer stable");
+    CHECK(p2 && std::string(p2) == proj1, "static buffer stable");
 
-    // ---- saveBackToSource(objects 默认模式) ----
-    // 编辑工程: 加一条绿色标记矩形
-    if (p1) {
+    // ---- (#2944) 多页 PDF: 全页图层进同一工程, 各层归属其页 ----
+    {
+        auto pdfM = (tmp / "bridge_multi.pdf").string();
+        std::filesystem::copy_file("test_multipage.pdf", pdfM, ec);
+        if (ec) { printf("[SKIP] test_multipage.pdf 缺失\n"); }
+        else {
+            pdfvec::ensurePdfiumInit();
+            setCurrentPage(0);
+            const char* pm = makeEditProject(pdfM.c_str());
+            CHECK(pm && *pm, "multi-page project created");
+            std::string projM = pm ? std::string(pm) : std::string();   // 静态缓冲立即拷贝
+            FccProjectIn in;
+            if (!projM.empty()) CHECK(pdffcc::loadFccProjectCurves(projM, in), "reload multi project");
+            int maxPage = -1, tagged = 0, curveLayers = 0;
+            for (const auto& l : in.layers) {
+                if (l.page >= 0) { tagged++; maxPage = std::max(maxPage, l.page); }
+                if (!nameMatchesPage(l.name, l.page)) { g_fail++; printf("[FAIL] multi layer name/page mismatch: %s page=%d\n", l.name.c_str(), l.page); }
+                if (l.type == "curve") curveLayers++;
+            }
+            CHECK(tagged == (int)in.layers.size() && tagged > 0, "multi: all layers page-tagged");
+            printf("  [info] multi layers=%d curveLayers=%d maxPage=%d\n",
+                   (int)in.layers.size(), curveLayers, maxPage);
+            // 几何表须覆盖全部页(与页号无关的写回基准)
+            int geomCount = 0;
+            {
+                size_t pos = in.metadataJson.find("\"pdf_pages\"");
+                size_t lb = pos == std::string::npos ? std::string::npos : in.metadataJson.find('[', pos);
+                size_t rb = lb == std::string::npos ? std::string::npos : in.metadataJson.find(']', lb);
+                if (lb != std::string::npos && rb != std::string::npos)
+                    for (size_t i = lb; i < rb; i++) if (in.metadataJson[i] == '{') geomCount++;
+            }
+            CHECK(geomCount >= 2, "multi: pdf_pages covers >1 page");
+            // 背景位图只给 entryPage(画布尺寸页), 其余页仅曲线
+            int bgCount = 0;
+            for (const auto& l : in.layers) if (l.type == "normal") bgCount++;
+            CHECK(bgCount == 1, "multi: single background layer (entry page only)");
+
+            // ---- 按 page 写回: 给第2页(page=1)加一条描边矩形 → 只影响该页 ----
+            pdffcc::FccProject proj;
+            proj.canvasW = in.canvasW;
+            proj.canvasH = in.canvasH;
+            for (const auto& l : in.layers) {
+                pdffcc::FccLayer wl;
+                wl.name = l.name; wl.type = l.type; wl.page = l.page;
+                wl.vectorMode = l.vectorMode; wl.visible = l.visible;
+                wl.opacity = l.opacity; wl.curves = l.curves;
+                proj.layers.push_back(std::move(wl));
+            }
+            int strokeOn1 = -1;
+            size_t curvesOn1 = 0;
+            for (size_t i = 0; i < proj.layers.size(); i++) {
+                if (proj.layers[i].page == 1 && proj.layers[i].type == "curve") {
+                    strokeOn1 = (int)i; curvesOn1 = proj.layers[i].curves.size();
+                }
+            }
+            pdffcc::FccCurve mark;
+            mark.isRect = true;
+            mark.xs = {0.55f, 0.9f, 0.9f, 0.55f};
+            mark.ys = {0.05f, 0.05f, 0.25f, 0.25f};
+            mark.line[0] = 255; mark.line[1] = 0; mark.line[2] = 0;
+            if (strokeOn1 >= 0) proj.layers[strokeOn1].curves.push_back(mark);
+            else {
+                pdffcc::FccLayer l;
+                l.name = "P2 手写描边"; l.type = "curve"; l.page = 1; l.vectorMode = true;
+                l.curves.push_back(mark);
+                proj.layers.push_back(std::move(l));
+            }
+            proj.metadataJson = in.metadataJson;
+            // (#14960) 锚点链: 插入页 id=99 → 锚定原第1页(index1)。写回必须把新页
+            // 插到该页**之前**(新页最终 index=1, 原p1及其后各页整体后移一位)
+            {
+                auto rb = proj.metadataJson.rfind('}');
+                if (rb != std::string::npos)
+                    proj.metadataJson.insert(rb, ",\"fcc_insert_pages\":\"99:1\"");
+            }
+            // (#14960) 「插入的新页」归宿(page>=源页数): 写回时须在 PDF 中新建一页承载
+            pdffcc::FccLayer ins;
+            ins.name = "插入页手写描边";
+            ins.type = "curve";
+            ins.page = 99;                 // 远超源页数 → 新建页归宿
+            ins.vectorMode = true;
+            pdffcc::FccCurve imark;
+            imark.isRect = true;
+            imark.xs = {0.1f, 0.4f, 0.4f, 0.1f};
+            imark.ys = {0.6f, 0.6f, 0.85f, 0.85f};
+            imark.line[1] = 255;
+            ins.curves.push_back(imark);
+            proj.layers.push_back(std::move(ins));
+            CHECK(pdffcc::saveFccProject(projM, proj), "save multi project");
+            size_t curvesOn0 = 0;
+            for (size_t i = 0; i < proj.layers.size(); i++)
+                if (proj.layers[i].page == 0 && proj.layers[i].type == "curve")
+                    curvesOn0 += proj.layers[i].curves.size();
+            CHECK(saveBackToSource(pdfM.c_str(), projM.c_str()) == 1, "multi saveBackToSource objects");
+            // 重提取全页: 新页必须落在锚点页之前 → 最终 index1=新页, 原p1内容位移到 index2
+            pdfvec::ExtractOptions opt;
+            opt.dpi = 96.0;
+            pdffcc::FccProject re;
+            pdfvec::ExtractStats rst;
+            CHECK(pdfvec::extractPdfAllPages(pdfM, 0, re, opt, &rst), "multi re-extract all pages");
+            size_t page0Curves = 0, newPageCurves = 0, shiftedP1Curves = 0;
+            for (const auto& l : re.layers) {
+                if (l.type != "curve") continue;
+                if (l.page == 0) page0Curves += l.curves.size();
+                else if (l.page == 1) newPageCurves += l.curves.size();
+                else if (l.page == 2) shiftedP1Curves += l.curves.size();
+            }
+            printf("  [info] srcPages=%d → pagesExtracted=%d; p0 %zu→%zu, 新页@idx1=%zu, 原p1@idx2=%zu(写回前%zu)\n",
+                   geomCount, rst.pagesExtracted, curvesOn0, page0Curves,
+                   newPageCurves, shiftedP1Curves, curvesOn1);
+            CHECK(rst.pagesExtracted == geomCount + 1, "总页数+1(插入新页)");
+            CHECK(page0Curves == curvesOn0, "锚点之前的页内容不受影响");
+            CHECK(newPageCurves >= 1 && newPageCurves <= 3, "新页按锚点落在原p1之前(idx1)并承载其曲线");
+            CHECK(shiftedP1Curves >= curvesOn1, "原p1整体后移一位且保留自身内容+新增标记");
+        }
+    }
+
+    // ---- saveBackToSource(objects 默认模式, 单页工程语义) ----
+    if (!proj1.empty()) {
         FccProjectIn in;
-        pdffcc::loadFccProjectCurves(p1, in);
-        // 重新组装可写工程(loadFccProjectCurves 只读曲线; 直接用写回原样数据+新层)
-        // 简化: 手工构造带 metadata 的最小工程复用原曲线
+        pdffcc::loadFccProjectCurves(proj1, in);
         pdffcc::FccProject proj;
         proj.canvasW = in.canvasW;
         proj.canvasH = in.canvasH;
         for (const auto& l : in.layers) {
             pdffcc::FccLayer wl;
-            wl.name = l.name;
-            wl.type = l.type;
-            wl.vectorMode = l.vectorMode;
-            wl.visible = l.visible;
-            wl.opacity = l.opacity;
-            wl.curves = l.curves;
+            wl.name = l.name; wl.type = l.type; wl.page = l.page;
+            wl.vectorMode = l.vectorMode; wl.visible = l.visible;
+            wl.opacity = l.opacity; wl.curves = l.curves;
+            wl.textboxes = l.textboxes;   // (#2947) 文本层内容随编辑保留
             proj.layers.push_back(std::move(wl));
         }
-        // 新标记曲线(矩形描边)
         pdffcc::FccCurve mark;
         mark.isRect = true;
         mark.xs = {0.6f, 0.9f, 0.9f, 0.6f};
         mark.ys = {0.05f, 0.05f, 0.25f, 0.25f};
         mark.line[0] = 255; mark.line[1] = 0; mark.line[2] = 0;
-        proj.layers[2].curves.push_back(mark);
+        int underIdx = -1;
+        for (size_t i = 0; i < proj.layers.size(); i++)
+            if (proj.layers[i].type == "curve") { underIdx = (int)i; break; }
+        CHECK(underIdx >= 0, "edited project under layer present");
+        if (underIdx >= 0)
+            proj.layers[underIdx].curves.push_back(mark);   // (#2944) 唯一曲线层=底层矢量
         proj.metadataJson = in.metadataJson;
         CHECK(pdffcc::saveFccProject(p1, proj), "save edited project");
 
         int rc = saveBackToSource(pdf.c_str(), p1);
         CHECK(rc == 1, "saveBackToSource objects mode");
-        // 重提取: stroke +1
+        // 重提取: (#2944 V5) 重建曲线渲染于保留内容之上 → 重提取层序=[bg][矢量]
         pdfvec::ExtractOptions opt;
         opt.dpi = 96.0;
         pdffcc::FccProject re;
         pdfvec::ExtractStats st;
         CHECK(pdfvec::extractPdfPage(pdf, 0, re, opt, &st), "re-extract");
-        CHECK(re.layers.size() == 3 && re.layers[2].curves.size() == 6, "stroke+mark after writeback");
+        const pdffcc::FccLayer* cv = nullptr;
+        for (const auto& l : re.layers) if (l.type == "curve") { cv = &l; break; }
+        CHECK(cv && cv->curves.size() == 10, "rebuilt curves +mark after writeback");
+        // (#2947) 文本对象原样保留(直接数页内 TEXT 对象, 不再计 ignored)
+        {
+            FPDF_DOCUMENT d = FPDF_LoadDocument(pdf.c_str(), nullptr);
+            FPDF_PAGE pg = d ? FPDF_LoadPage(d, 0) : nullptr;
+            int textObjs = 0;
+            if (pg)
+                for (int i = 0; i < FPDFPage_CountObjects(pg); i++)
+                    if (FPDFPageObj_GetType(FPDFPage_GetObject(pg, i)) == FPDF_PAGEOBJ_TEXT)
+                        textObjs++;
+            if (pg) FPDF_ClosePage(pg);
+            if (d) FPDF_CloseDocument(d);
+            CHECK(textObjs >= 1, "text preserved (未捕获对象原样保留)");
+        }
     }
 
     // ---- annot 模式(metadata fcc_writeback_mode) ----
@@ -106,8 +276,9 @@ int main() {
             proj.canvasW = in.canvasW;
             proj.canvasH = in.canvasH;
             pdffcc::FccLayer l;
-            l.name = "批注";
+            l.name = "P1 批注";
             l.type = "curve";
+            l.page = 0;
             l.vectorMode = true;
             pdffcc::FccCurve r;
             r.isRect = true;
@@ -116,11 +287,10 @@ int main() {
             r.line[0] = 255;
             l.curves.push_back(r);
             proj.layers.push_back(std::move(l));
-            // metadata: 源 + annot 模式
             std::string p = pdfA;
             for (auto& c : p) if (c == '\\') c = '/';
             proj.metadataJson = "{\"fcc_edit_source\":\"" + p +
-                "\",\"fcc_writeback_mode\":\"annot\"}";
+                "\",\"pdf_page\":0,\"fcc_writeback_mode\":\"annot\"}";
             CHECK(pdffcc::saveFccProject(pa, proj), "save annot project");
             int rc = saveBackToSource(pdfA.c_str(), pa);
             CHECK(rc == 1, "saveBackToSource annot mode");

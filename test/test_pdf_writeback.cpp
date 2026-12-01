@@ -2,9 +2,11 @@
 // 流程: gen_test_vector_pdf 生成矢量 PDF → extract → 模拟编辑(加曲线/删曲线/改色)
 //   → objects 写回 → 重新 extract → 验证编辑生效(闭环)
 // annot 模式: 原内容保留 + 批注计数验证
+#define NOMINMAX   // fpdfview 头链引入 windows.h: 屏蔽 min/max 宏污染 std::max
 #include "../src/pdf_writeback.h"
 #include "../src/pdf_vector_extract.h"
 #include "../src/pdf_fcc_format.h"
+#include "../3rd/pdfium/include/fpdf_edit.h"   // (#2947) 页对象类型计数(TEXT 保留断言)
 #include <cstdio>
 #include <cmath>
 #include <string>
@@ -58,19 +60,36 @@ int main() {
     FccProject proj;
     ExtractStats st0;
     CHECK(extractPdfPage(pdfPath, 0, proj, opt, &st0), "initial extract");
-    size_t fillCount0 = proj.layers[1].curves.size();
-    size_t strokeCount0 = proj.layers[2].curves.size();
-    printf("  [info] 初始: fill=%zu stroke=%zu\n", fillCount0, strokeCount0);
+    // (#2944 z序/#2947 文本层) fixture=[6 path][text 顶层] → 3 层: [0]"P1 底层矢量"
+    // (填充+描边按对象 z 序混合) [1]"P1 PDF 背景"(透明底) [2..]文本层; over 槽空
+    CHECK(proj.layers.size() == 3, "under + transparent bg + text (#2947)");
+    CHECK(proj.layers[0].name == "P1 底层矢量" && proj.layers[0].type == "curve", "under layer");
+    const FccLayer* bgL = nullptr; const FccLayer* txL = nullptr;
+    for (const auto& l : proj.layers) {
+        if (l.type == "normal" && !l.image) bgL = &l;
+        else if (l.type == "text") txL = &l;
+    }
+    CHECK(bgL && bgL->name == "P1 PDF 背景", "bg layer");
+    CHECK(txL && !txL->textboxes.empty(), "text layer (#2947)");
+    auto& curves = proj.layers[0].curves;
+    size_t fillCount0 = 0, strokeCount0 = 0;
+    for (const auto& c : curves) (c.fill ? fillCount0 : strokeCount0)++;
+    size_t total0 = curves.size();
+    printf("  [info] 初始: fill=%zu stroke=%zu total=%zu\n", fillCount0, strokeCount0, total0);
+    CHECK(fillCount0 >= 2 && strokeCount0 >= 2, "fill/stroke curves exist");
 
     // ---- 模拟编辑 ----
-    // 1. 填充层: 首条红色改青色; 追加一条新填充曲线(标记批注场景的"画框")
-    auto& fills = proj.layers[1].curves;
-    CHECK(fills.size() >= 2, "fills exist");
-    if (fills.size() >= 2) {
-        fills[1].c1[0] = 0; fills[1].c1[1] = 255; fills[1].c1[2] = 255;  // 红→青
-        fills[1].c2[0] = 0; fills[1].c2[1] = 255; fills[1].c2[2] = 255;
-        fills[1].line[0] = 0; fills[1].line[1] = 255; fills[1].line[2] = 255;
+    // 1. 红色填充矩形改青色(fixture 首条 fill=白底全页 rect, 红矩形按色定位); 追加绿色标记
+    bool cyanDone = false;
+    for (auto& c : curves) {
+        if (!cyanDone && c.fill == 1 && c.c1[0] == 255 && c.c1[1] == 0 && c.c1[2] == 0) {
+            c.c1[0] = 0; c.c1[1] = 255; c.c1[2] = 255;   // 红→青
+            c.c2[0] = 0; c.c2[1] = 255; c.c2[2] = 255;
+            c.line[0] = 0; c.line[1] = 255; c.line[2] = 255;
+            cyanDone = true;
+        }
     }
+    CHECK(cyanDone, "fill curve recolored");
     FccCurve mark;   // 新标记矩形(用户在 fcc 画的新框)
     mark.isRect = true;
     mark.xs = {0.30f, 0.40f, 0.40f, 0.30f};
@@ -79,11 +98,15 @@ int main() {
     mark.c1[0] = 0; mark.c1[1] = 255; mark.c1[2] = 0;     // 绿色标记
     mark.c2[0] = 0; mark.c2[1] = 255; mark.c2[2] = 0;
     mark.line[0] = 0; mark.line[1] = 255; mark.line[2] = 0;
-    fills.push_back(mark);
-    // 2. 描边层: 删 1 条(模拟用户删除)
-    if (proj.layers[2].curves.size() > 1) proj.layers[2].curves.pop_back();
-    size_t fillCount1 = fills.size();
-    size_t strokeCount1 = proj.layers[2].curves.size();
+    curves.push_back(mark);
+    // 2. 删 1 条描边(模拟用户删除)
+    bool popped = false;
+    for (size_t i = curves.size(); i-- > 0;) {
+        if (!popped && curves[i].fill == 0) { curves.erase(curves.begin() + i); popped = true; }
+    }
+    CHECK(popped, "stroke removed");
+    size_t total1 = curves.size();
+    printf("  [info] 编辑后: total=%zu\n", total1);
 
     auto fccPath = (tmp / "wb_test.fcc").string();
     CHECK(saveFccProject(fccPath, proj), "save edited project");
@@ -94,35 +117,109 @@ int main() {
     CHECK(hasPdfEditSource(fccPath, &src, &pg), "has edit source");
     CHECK(pg == 0, "edit source page");
 
-    // ---- objects 写回 ----
+    // ---- objects 写回: captured 三槽重建(全部 path captured → 删除重建, 文本保留) ----
     WritebackStats wb;
     std::string outPdf;
     CHECK(writebackFccToPdf(fccPath, "objects", "", &outPdf, &wb), "objects writeback");
-    printf("  [info] objects 写回: removed=%d written=%d\n", wb.pathsRemoved, wb.objectsWritten);
-    CHECK(wb.pathsRemoved >= 7, "removed original paths");
-    CHECK(wb.objectsWritten == (int)(fillCount1 + strokeCount1), "written = edited curves");
+    printf("  [info] objects 写回: pages=%d removed=%d written=%d unmodified=%d\n",
+           wb.pagesWritten, wb.pathsRemoved, wb.objectsWritten, wb.pagesUnmodified);
+    CHECK(wb.pagesWritten == 1, "1 page written");
+    CHECK(wb.pagesUnmodified == 0, "0 pages unmodified (first write)");
+    CHECK(wb.pathsRemoved >= 5, "captured top objects removed");
+    CHECK(wb.objectsWritten == (int)total1, "written = edited curves");
     CHECK(std::filesystem::file_size(pdfPath) > 500, "pdf rewritten non-trivial");
     CHECK(!std::filesystem::exists(pdfPath + ".fccwb.tmp"), "tmp cleaned");
 
     // ---- 闭环: 重新提取验证编辑生效 ----
+    // (#2944 V5/#2947) 编辑后重建页渲染序=[text][重建曲线] → 重提取层序含
+    // [PDF 背景][矢量(重建)]+文本层; 按类型定位曲线层校验
     FccProject proj2;
     ExtractStats st1;
     CHECK(extractPdfPage(pdfPath, 0, proj2, opt, &st1), "re-extract after writeback");
-    if (proj2.layers.size() == 3) {
-        const auto& f2 = proj2.layers[1].curves;
-        const auto& s2 = proj2.layers[2].curves;
-        printf("  [info] 重提取: fill=%zu stroke=%zu\n", f2.size(), s2.size());
-        CHECK(f2.size() == fillCount1, "fill count preserved");
-        CHECK(s2.size() == strokeCount1, "stroke count preserved");
-        CHECK(hasFillColor(f2, 0, 255, 255), "edited cyan fill roundtrip");
-        CHECK(hasFillColor(f2, 0, 255, 0), "new green mark roundtrip");
-        CHECK(hasAnchor(f2, 0.30, 0.30, 6e-3), "new mark anchor");
-        CHECK(!hasFillColor(f2, 255, 0, 0), "original red replaced (重建语义)");
-        // 原蓝描边矩形仍在(未删的描边保留)
-        CHECK(hasStrokeColor(s2, 0, 0, 255), "blue stroke preserved");
+    const FccLayer* cv2 = nullptr;
+    for (const auto& l : proj2.layers) if (l.type == "curve") { cv2 = &l; break; }
+    if (cv2) {
+        const auto& c2 = cv2->curves;
+        printf("  [info] 重提取: total=%zu layers=%zu\n", c2.size(), proj2.layers.size());
+        CHECK(c2.size() == total1, "curve count preserved");
+        CHECK(hasFillColor(c2, 0, 255, 255), "edited cyan fill roundtrip");
+        CHECK(hasFillColor(c2, 0, 255, 0), "new green mark roundtrip");
+        CHECK(hasAnchor(c2, 0.30, 0.30, 6e-3), "new mark anchor");
+        CHECK(!hasFillColor(c2, 255, 0, 0), "original red replaced (重建语义)");
+        CHECK(hasStrokeColor(c2, 0, 0, 255), "blue stroke preserved");
+    } else {
+        g_fail++;
+        printf("[FAIL] re-extract no curve layer layers=%zu (line %d)\n", proj2.layers.size(), __LINE__);
     }
-    // 文本仍在背景(ignored 计数)
-    CHECK(st1.ignoredObjects >= 1, "text still in background");
+    // (#2947) 文本独立成层, 不再计 ignored; 直接校验原文本对象仍在页内(未捕获保留)
+    {
+        FPDF_DOCUMENT d = FPDF_LoadDocument(pdfPath.c_str(), nullptr);
+        FPDF_PAGE p = d ? FPDF_LoadPage(d, 0) : nullptr;
+        int textObjs = 0;
+        if (p)
+            for (int i = 0; i < FPDFPage_CountObjects(p); i++)
+                if (FPDFPageObj_GetType(FPDFPage_GetObject(p, i)) == FPDF_PAGEOBJ_TEXT)
+                    textObjs++;
+        if (p) FPDF_ClosePage(p);
+        if (d) FPDF_CloseDocument(d);
+        CHECK(textObjs >= 1, "text objects preserved in page (#2947 layer semantics)");
+    }
+
+    // ---- (#2944) 幂等: 未再编辑 → 第二次写回 0 页重写, 文件字节一致 ----
+    {
+        auto readBytes = [](const std::string& p) {
+            std::string s;
+            FILE* f = fopen(p.c_str(), "rb");
+            if (f) { char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n); fclose(f); }
+            return s;
+        };
+        std::string before = readBytes(pdfPath);
+        WritebackStats wb2;
+        std::string outPdf2;
+        CHECK(writebackFccToPdf(fccPath, "objects", "", &outPdf2, &wb2), "idempotent writeback ok");
+        CHECK(wb2.pagesWritten == 0, "idempotent: 0 pages rewritten");
+        CHECK(wb2.pagesUnmodified == 1, "idempotent: page skipped by page sig");
+        CHECK(readBytes(pdfPath) == before, "idempotent: file bytes identical");
+        CHECK(!std::filesystem::exists(pdfPath + ".fccwb.tmp"), "idempotent: no tmp file");
+    }
+
+    // ---- (#2944) 多页未改页整页跳过: 改 1 页 → 其余 4 页 0 重写且内容不变 ----
+    {
+        auto mp = (tmp / "wb_multi.pdf").string();
+        std::error_code ec;
+        std::filesystem::copy_file("test_multipage.pdf", mp, ec);
+        if (ec) printf("[SKIP] test_multipage.pdf 缺失\n");
+        else {
+            FccProject ap; ExtractStats ast;
+            CHECK(extractPdfAllPages(mp, 0, ap, opt, &ast), "multi extract");
+            CHECK(ast.pagesExtracted == 5, "multi: 5 pages extracted");
+            FccProject ep = ap;   // 拷贝编辑(只改第 2 页 page=1 的曲线 → 页签名变)
+            bool touched = false;
+            for (auto& l : ep.layers) {
+                if (l.page != 1 || l.type != "curve" || l.curves.empty()) continue;
+                l.curves[0].line[0] = 255; l.curves[0].line[1] = 0; l.curves[0].line[2] = 0;
+                touched = true;
+            }
+            CHECK(touched, "multi: page1 curve layer found");
+            auto fccM = (tmp / "wb_multi.fcc").string();
+            CHECK(saveFccProject(fccM, ep), "multi save project");
+            WritebackStats wbm;
+            std::string outM;
+            CHECK(writebackFccToPdf(fccM, "objects", "", &outM, &wbm), "multi writeback");
+            printf("  [info] 多页写回: pages=%d unmodified=%d removed=%d written=%d\n",
+                   wbm.pagesWritten, wbm.pagesUnmodified, wbm.pathsRemoved, wbm.objectsWritten);
+            CHECK(wbm.pagesWritten == 1, "multi: only modified page rewritten");
+            CHECK(wbm.pagesUnmodified == 4, "multi: 4 unmodified pages skipped");
+            CHECK(wbm.pathsRemoved >= 2, "multi: modified page objects removed");
+            // 闭环: 未改页内容不变(page0 曲线数一致)
+            FccProject rp; ExtractStats rst;
+            CHECK(extractPdfAllPages(mp, 0, rp, opt, &rst), "multi re-extract");
+            size_t p0a = 0, p0b = 0;
+            for (const auto& l : ap.layers) if (l.page == 0 && l.type == "curve") p0a += l.curves.size();
+            for (const auto& l : rp.layers) if (l.page == 0 && l.type == "curve") p0b += l.curves.size();
+            CHECK(p0a == p0b && p0a > 0, "multi: untouched page content preserved");
+        }
+    }
 
     // ---- annot 模式: 原内容保留 + 批注叠加 ----
     // 用回原模板重新生成(内容未写回状态)

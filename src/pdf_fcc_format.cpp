@@ -322,6 +322,47 @@ bool readZipStore(const std::string& bytes, const std::string& name, std::string
     return false;
 }
 
+// (#2944 写回基线更新) STORED ZIP 全条目枚举提取: 中央目录逐条目读出
+// {name,data}(CRC 校验; 单条目损坏=false 整体失败 — 条目重打包不容半损)
+bool readZipStoreAll(const std::string& bytes, std::vector<ZipEntry>& out) {
+    out.clear();
+    if (bytes.size() < 22) return false;
+    size_t eocdPos = std::string::npos;
+    size_t scanEnd = bytes.size() - 22;
+    size_t scanFrom = scanEnd > 65535 ? scanEnd - 65535 : 0;
+    for (size_t i = scanEnd; ; i--) {
+        if (readU32(bytes, i) == 0x06054b50) { eocdPos = i; break; }
+        if (i == scanFrom) break;
+    }
+    if (eocdPos == std::string::npos) return false;
+    uint16_t count = readU16(bytes, eocdPos + 10);
+    uint32_t cdOffset = readU32(bytes, eocdPos + 16);
+    size_t pos = cdOffset;
+    for (uint16_t i = 0; i < count; i++) {
+        if (readU32(bytes, pos) != 0x02014b50) return false;
+        uint32_t crc = readU32(bytes, pos + 16);
+        uint32_t csize = readU32(bytes, pos + 20);
+        uint16_t nameLen = readU16(bytes, pos + 28);
+        uint16_t extraLen = readU16(bytes, pos + 30);
+        uint16_t commentLen = readU16(bytes, pos + 32);
+        uint32_t lho = readU32(bytes, pos + 42);
+        if (pos + 46 + nameLen > bytes.size()) return false;
+        ZipEntry e;
+        e.name = bytes.substr(pos + 46, nameLen);
+        if (readU32(bytes, lho) != 0x04034b50) return false;
+        uint16_t lNameLen = readU16(bytes, lho + 26);
+        uint16_t lExtraLen = readU16(bytes, lho + 28);
+        size_t dataPos = lho + 30 + lNameLen + lExtraLen;
+        if (dataPos + csize > bytes.size()) return false;
+        e.data = bytes.substr(dataPos, csize);
+        if (crc != 0 && crc32Calc(e.data.data(), e.data.size()) != crc) return false;
+        e.crc = crc;
+        out.push_back(std::move(e));
+        pos += 46 + (size_t)nameLen + extraLen + commentLen;
+    }
+    return true;
+}
+
 std::string xmlEscape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -424,11 +465,14 @@ std::string encodeCurvesAttr(const std::vector<FccCurve>& cs) {
         for (size_t ai = 0; ai < c.xs.size(); ai++) {
             char cb[80];
             float pr = (hasPressure && ai < c.ps.size()) ? c.ps[ai] : 1.f;
+            // %.9g: float 十进制无损往返(9 位有效必还原原 bit); %.6f 对边界值
+            // (如 x=.895) 舍入改变 float 方向 → 1ULP 抖动跨越签名量化边界 →
+            // 页签名往返失配整页误重写(#2944 72 页实测根因)
             if (std::abs(pr - 1.f) > 0.001f)
-                snprintf(cb, sizeof cb, "%s%.6f,%.6f,%.4f", (ai > 0) ? ";" : "",
+                snprintf(cb, sizeof cb, "%s%.9g,%.9g,%.9g", (ai > 0) ? ";" : "",
                          c.xs[ai], c.ys[ai], pr);
             else
-                snprintf(cb, sizeof cb, "%s%.6f,%.6f", (ai > 0) ? ";" : "",
+                snprintf(cb, sizeof cb, "%s%.9g,%.9g", (ai > 0) ? ";" : "",
                          c.xs[ai], c.ys[ai]);
             out += cb;
         }
@@ -599,6 +643,132 @@ bool parseCurvesAttr(const std::string& attr, std::vector<FccCurve>& out) {
     return true;
 }
 
+// ============================================================ (#2944) 写回保真签名
+static uint64_t sigMix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+    return h;
+}
+static uint64_t sigMixFloat(uint64_t h, float f, double scale) {
+    long long q = (long long)std::llround((double)f * scale);
+    return sigMix(h, (uint64_t)q);
+}
+static uint64_t sigMixBytes(uint64_t h, const void* p, size_t n) {
+    const uint8_t* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; i++) h = sigMix(h, b[i]);
+    return h;
+}
+
+uint64_t fccCurveQuantHash(const FccCurve& c) {
+    uint64_t h = 1469598103934665603ull;
+    h = sigMix(h, (uint8_t)c.isRect); h = sigMix(h, (uint8_t)c.inverted);
+    h = sigMix(h, (uint8_t)c.open);
+    h = sigMix(h, c.xs.size());
+    for (size_t i = 0; i < c.xs.size(); i++) {
+        // 点坐标万分位量化: 串编码已改 %.9g(float 无损往返, #2944), 量化噪声
+        // 只剩真编辑意图, 边界 ULP 抖动已由无损编码根除
+        h = sigMixFloat(h, c.xs[i], 10000.0);
+        h = sigMixFloat(h, c.ys[i], 10000.0);
+    }
+    h = sigMixFloat(h, c.size, 100.0);
+    h = sigMixFloat(h, c.hardness, 1000.0);
+    h = sigMixFloat(h, c.opacity, 1000.0);
+    h = sigMix(h, (uint64_t)c.shape); h = sigMix(h, (uint64_t)c.fill);
+    h = sigMix(h, (uint64_t)c.mode); h = sigMix(h, (uint64_t)c.prSz); h = sigMix(h, (uint64_t)c.prOp);
+    h = sigMixBytes(h, c.line, 4); h = sigMixBytes(h, c.c1, 4); h = sigMixBytes(h, c.c2, 4);
+    h = sigMixFloat(h, c.gx1, 100.0); h = sigMixFloat(h, c.gy1, 100.0);
+    h = sigMixFloat(h, c.gx2, 100.0); h = sigMixFloat(h, c.gy2, 100.0);
+    return h;
+}
+
+uint64_t fccCurvesQuantHash(const std::vector<FccCurve>& cs) {
+    uint64_t h = 1469598103934665603ull;
+    h = sigMix(h, cs.size());
+    for (const auto& c : cs) h = sigMix(h, fccCurveQuantHash(c));
+    return h;
+}
+
+// (#2944图像层) 图像层签名要素: 基线 hash(像素⊕矩阵) + 摆放(off/scale/rotation)
+// + 像素编辑标记; 全默认时与"未编辑"基线一致 → 页跳过写回(字节不动)
+static uint64_t sigImageLayer(uint64_t h, const std::string& imgHash,
+                              double offX, double offY, double sx, double sy,
+                              double rot, bool edited) {
+    h = sigMixBytes(h, imgHash.data(), imgHash.size());
+    auto q = [](double v) { return (uint64_t)(long long)std::llround(v * 100.0); };
+    h = sigMix(h, q(offX)); h = sigMix(h, q(offY));
+    h = sigMix(h, q(sx)); h = sigMix(h, q(sy));
+    h = sigMix(h, q(rot));
+    h = sigMix(h, (uint8_t)edited);
+    return h;
+}
+
+template <typename LayerT>
+static uint64_t pageSigImpl(const std::vector<LayerT>& layers) {
+    uint64_t h = 1469598103934665603ull;
+    int counted = 0;
+    for (const auto& l : layers) {
+        // bg 位图层(派生数据)不参与; (#2944图像层) image=true 的像素层参与;
+        // (#2947文本层) type="text" 的文本框串参与(串内字段已量化, 直接字节hash)
+        if (l.type != "curve" && !l.image && l.type != "text") continue;
+        counted++;
+        h = sigMix(h, (uint8_t)l.visible);
+        h = sigMixFloat(h, l.opacity, 10000.0);
+        if (l.type == "curve") h = sigMix(h, fccCurvesQuantHash(l.curves));
+        else if (l.type == "text")
+            h = sigMixBytes(h, l.textboxes.data(), l.textboxes.size());
+        else h = sigImageLayer(h, l.imgHash, l.offX, l.offY, l.scaleX, l.scaleY,
+                               l.rotation, l.imgEdited);
+    }
+    h = sigMix(h, counted);
+    return h;
+}
+uint64_t fccPageSigFromLayers(const std::vector<FccLayerIn>& layers) {
+    return pageSigImpl(layers);
+}
+uint64_t fccPageSigFromLayers(const std::vector<FccLayer>& layers) {
+    return pageSigImpl(layers);
+}
+// (#2944 写回) 指针视图版: 分组后 vector<const LayerT*> 与实体版逐位一致
+template <typename LayerT>
+static uint64_t pageSigPtrImpl(const std::vector<const LayerT*>& layers) {
+    uint64_t h = 1469598103934665603ull;
+    int counted = 0;
+    for (const LayerT* l : layers) {
+        if (!l) continue;
+        if (l->type == "curve") {
+            counted++;
+            h = sigMix(h, (uint8_t)l->visible);
+            h = sigMixFloat(h, l->opacity, 10000.0);
+            h = sigMix(h, fccCurvesQuantHash(l->curves));
+        } else if (l->image) {   // (#2944图像层)
+            counted++;
+            h = sigMix(h, (uint8_t)l->visible);
+            h = sigMixFloat(h, l->opacity, 10000.0);
+            h = sigImageLayer(h, l->imgHash, l->offX, l->offY, l->scaleX,
+                              l->scaleY, l->rotation, l->imgEdited);
+        } else if (l->type == "text") {   // (#2947文本层)
+            counted++;
+            h = sigMix(h, (uint8_t)l->visible);
+            h = sigMixFloat(h, l->opacity, 10000.0);
+            h = sigMixBytes(h, l->textboxes.data(), l->textboxes.size());
+        }
+    }
+    h = sigMix(h, counted);
+    return h;
+}
+uint64_t fccPageSigFromLayers(const std::vector<const FccLayerIn*>& layers) {
+    return pageSigPtrImpl(layers);
+}
+uint64_t fccPageSigFromLayers(const std::vector<const FccLayer*>& layers) {
+    return pageSigPtrImpl(layers);
+}
+
+std::string sigToHex(uint64_t v) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)v);
+    return std::string(buf);
+}
+
 // ============================================================ 工程读写
 static std::string extractAttrLocal(const std::string& tag, const std::string& name) {
     std::string key = name + "=\"";
@@ -658,7 +828,7 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
     int layerIdx = 0;
     bool needBlank = false;
     for (const auto& l : proj.layers)
-        if (l.rgba.empty() && !l.curves.empty()) { needBlank = true; break; }
+        if (l.rgba.empty() && (!l.curves.empty() || l.type == "text")) { needBlank = true; break; }
     if (needBlank) {
         blankPng = encodePngRgba(std::vector<uint8_t>((size_t)proj.canvasW * proj.canvasH * 4, 0),
                                  proj.canvasW, proj.canvasH);
@@ -670,7 +840,12 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
     for (const auto& l : proj.layers) {
         std::string src;
         if (!l.rgba.empty()) {
-            std::string png = encodePngRgba(l.rgba, proj.canvasW, proj.canvasH);
+            // (#2944图像层) 原生尺寸(w/h 与像素数一致时), 否则画布尺寸(bg/手工层)
+            int lw = proj.canvasW, lh = proj.canvasH;
+            if (l.w > 0 && l.h > 0 && l.rgba.size() == (size_t)l.w * l.h * 4) {
+                lw = l.w; lh = l.h;
+            }
+            std::string png = encodePngRgba(l.rgba, lw, lh);
             if (png.empty()) return false;
             src = "data/layer" + std::to_string(layerIdx) + ".png";
             ZipEntry e;
@@ -684,6 +859,7 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
         }
         stackXml += "    <layer src=\"" + src + "\" name=\"" + xmlEscape(l.name) + "\"";
         stackXml += " fcc_type=\"" + l.type + "\"";
+        if (l.page >= 0) stackXml += " fcc_page=\"" + std::to_string(l.page) + "\"";   // (#2944) 页归宿
         if (!l.visible) stackXml += " visibility=\"hidden\"";
         stackXml += " fcc_locked=\"0\"";
         stackXml += " fcc_layer_id=\"" + std::to_string(layerIdx + 1) + "\"";
@@ -698,7 +874,38 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
         char ob[48];
         snprintf(ob, sizeof ob, " opacity=\"%.6f\"", l.opacity);
         stackXml += ob;
-        stackXml += " x=\"0\" y=\"0\"/>\n";
+        // (#2944图像层) 摆放: 整型偏移(主工程 x/y 语义) + 缩放/旋转(非默认才写)
+        {
+            char pbuf[192];
+            snprintf(pbuf, sizeof pbuf, " x=\"%d\" y=\"%d\"",
+                     (int)std::floor(l.offX), (int)std::floor(l.offY));
+            stackXml += pbuf;
+            if (l.scaleX != 1.0 || l.scaleY != 1.0) {
+                snprintf(pbuf, sizeof pbuf, " fcc_scale_x=\"%.9g\" fcc_scale_y=\"%.9g\"",
+                         l.scaleX, l.scaleY);
+                stackXml += pbuf;
+            }
+            if (l.rotation != 0.0) {
+                snprintf(pbuf, sizeof pbuf, " fcc_rotation=\"%.9g\"", l.rotation);
+                stackXml += pbuf;
+            }
+        }
+        // (#2944图像层) 自有标记: 基线 hash + 基线摆放(off,scale) + 原页矩阵(pt) + 像素编辑标记
+        if (l.image) {
+            stackXml += " fcc_img=\"1\"";
+            if (!l.imgHash.empty()) stackXml += " fcc_img_h=\"" + l.imgHash + "\"";
+            char bbuf[128];
+            snprintf(bbuf, sizeof bbuf, "%.9g,%.9g,%.9g,%.9g",
+                     l.imgBaseOffX, l.imgBaseOffY, l.imgBaseScaleX, l.imgBaseScaleY);
+            stackXml += " fcc_img_bbox=\"" + std::string(bbuf) + "\"";
+            if (!l.imgMat.empty()) stackXml += " fcc_img_m=\"" + l.imgMat + "\"";
+            if (l.imgEdited) stackXml += " fcc_img_edit=\"1\"";
+        }
+        // (#2947文本层) 文本框集合属性(串内 base64/数字, 无 XML 特殊字符 → 与
+        // fcc_curves 同风格原样写入, 不转义)
+        if (l.type == "text" && !l.textboxes.empty())
+            stackXml += " fcc_textboxes=\"" + l.textboxes + "\"";
+        stackXml += "/>\n";
     }
     stackXml += "  </stack>\n</image>\n";
     if (needBlank) {
@@ -846,6 +1053,11 @@ bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
         FccLayerIn li;
         li.name = extractAttrLocal(rl.tag, "name");
         li.type = extractAttrLocal(rl.tag, "fcc_type");
+        // (#2944) 页归宿: fcc_page 缺失=-1(未标注, 写回按 metadata pdf_page)
+        {
+            std::string pg = extractAttrLocal(rl.tag, "fcc_page");
+            li.page = pg.empty() ? -1 : atoi(pg.c_str());
+        }
         li.vectorMode = extractAttrLocal(rl.tag, "fcc_vector") == "1";
         li.visible = extractAttrLocal(rl.tag, "visibility") != "hidden";
         li.opacity = 1.f;
@@ -866,10 +1078,49 @@ bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
                 if (!vattr.empty()) parseVStyleAttr(vattr, li.curves);
             }
         }
+        // (#2944图像层) 摆放几何 + 自有标记 + 像素条目名(写回按需解码)
+        li.src = extractAttrLocal(rl.tag, "src");
+        {
+            // x/y 边界限定: 防 "y=\"" 误匹配 opacity="..." 尾部(镜像主工程 editor.cpp)
+            auto xPos = rl.tag.find(" x=\"");
+            if (xPos == std::string::npos) xPos = rl.tag.find("<x=\"");
+            if (xPos != std::string::npos) li.offX = atof(rl.tag.c_str() + xPos + 4);
+            auto yPos = rl.tag.find(" y=\"");
+            if (yPos == std::string::npos) yPos = rl.tag.find("<y=\"");
+            if (yPos != std::string::npos) li.offY = atof(rl.tag.c_str() + yPos + 4);
+            std::string s;
+            s = extractAttrLocal(rl.tag, "fcc_scale_x");  if (!s.empty()) li.scaleX = atof(s.c_str());
+            s = extractAttrLocal(rl.tag, "fcc_scale_y");  if (!s.empty()) li.scaleY = atof(s.c_str());
+            s = extractAttrLocal(rl.tag, "fcc_rotation"); if (!s.empty()) li.rotation = atof(s.c_str());
+            li.image = extractAttrLocal(rl.tag, "fcc_img") == "1";
+            li.imgEdited = extractAttrLocal(rl.tag, "fcc_img_edit") == "1";
+            li.imgHash = extractAttrLocal(rl.tag, "fcc_img_h");
+            {   // fcc_img_bbox = "offX,offY,scaleX,scaleY" 基线摆放
+                std::string bb = extractAttrLocal(rl.tag, "fcc_img_bbox");
+                size_t q = 0, n = 0;
+                while (q < bb.size() && n < 4) {
+                    size_t comma = bb.find(',', q);
+                    double v = atof(bb.c_str() + q);
+                    if (n == 0) li.imgBaseOffX = v;
+                    else if (n == 1) li.imgBaseOffY = v;
+                    else if (n == 2) li.imgBaseScaleX = v;
+                    else li.imgBaseScaleY = v;
+                    n++;
+                    if (comma == std::string::npos) break;
+                    q = comma + 1;
+                }
+            }
+            li.imgMat = extractAttrLocal(rl.tag, "fcc_img_m");
+        }
+        // (#2947文本层) 文本框集合(宿主保存/写回读取共用; 原样读, 与 fcc_curves 一致)
+        li.textboxes = extractAttrLocal(rl.tag, "fcc_textboxes");
         layers.push_back(std::move(li));
     }
-    // top-down(Krita) → 反转为 bottom-up
-    if (hasCropped) std::reverse(layers.begin(), layers.end());
+    // (#2944图像层) .fcc(fcp 容器, stack.xml 恒含 fcc_version)图层序规范为 bottom-up,
+    // 不做 Krita top-down 反转(图像层原生尺寸会使 hasCropped 误判); 仅无该标记
+    // (ORA 类)且存在裁剪层时才反转。
+    if (hasCropped && stackXml.find("fcc_version") == std::string::npos)
+        std::reverse(layers.begin(), layers.end());
     out.layers = std::move(layers);
     readZipStore(bytes, "metadata.json", out.metadataJson);
     return true;

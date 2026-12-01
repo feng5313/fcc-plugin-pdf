@@ -14,6 +14,12 @@
 //      - host 拒绝 version > FCC_PLUGIN_API_VERSION 的插件(其可能读越界)。
 //   v37 例外: v32~v36 的 python_* 4字段已删除(python plugin 移除), 中段
 //   布局变化 → MIN 同步提到 37, 拒绝一切旧布局插件(字段错位=崩溃)。
+//   v47: FccFileFormatPluginFuncs 尾部追加 make_edit_project/
+//   save_back_to_source(通用编辑提供者协议, 宿主侧按 version>=47 判空;
+//   结构体拷贝按版本截断防旧插件越界读)。
+//   v48: FccHostApi 尾部追加 register_system_association(插件格式系统
+//   默认关联声明: 主体走勾选同链设 UserChoice+Hash, 「自动」开关与用户
+//   意愿门控内聚在主体侧, 任何插件格式通用, 主体零格式知识)。
 //
 // Plugin lifecycle:
 //   1. Host LoadLibrary(plugin.dll)
@@ -140,7 +146,7 @@ extern "C" {
 // = FccHostApi 当前布局版本(下方尾部追加的 vN 历史标记最大值)。
 // host 拒绝 version > 本值的插件; v37 起中段 python_* 字段已删除 → 布局
 // 与 v4~v36 全部不兼容, MIN=37 拒绝旧布局插件(仅同版本布局可加载)。
-#define FCC_PLUGIN_API_VERSION 47
+#define FCC_PLUGIN_API_VERSION 48
 // host 接受的插件最低版本(v37: python_* 字段删除=中段布局变化, 旧版插件
 // 按旧偏移读字段必然错位 → 拒绝加载并日志提示更新插件)
 #define FCC_PLUGIN_API_VERSION_MIN 37
@@ -984,6 +990,27 @@ typedef struct FccHostApi {
     // (state=ready)条目低频查询, seq>0 → 释放旧纹理重新 request+poll
     // = 旋转/特效/封面更新后预览条实时刷新。任意线程可调(内部有锁)。
     uint64_t (*thumbnail_revision)(const char* path);
+
+    // ---- v48: 插件格式系统默认关联 (#2940, append-only) ----
+    // 插件声明「把 ext 设为系统默认打开程序」: 主体内部走设置页勾选完全
+    // 同链(ProgID键树→.ext默认值→UserChoice/UserChoiceLatest+Hash→
+    // OpenWithProgids→闭环权威复查), 与手动勾选效果一致。ext 带点/不带点
+    // 均可(如 ".heic")。门控内聚在主体侧(插件零配置知识):
+    //   1) 设置「文件关联→自动」总开关(association.auto_associate)关闭时跳过;
+    //   2) 用户在设置页显式取消过该扩展名关联后不再自动重关(尊重用户意愿);
+    //   3) 已是 fcc 默认时幂等跳过(不重写 UserChoice 避免无谓竞态)。
+    // 返回: 0=失败/参数空(非Windows恒0) 1=本次新设为默认
+    //       2=已是 fcc 默认(幂等) 3=跳过(「自动」关或用户已取消过)。
+    // 插件加载不应依赖本结果(失败仅日志不阻断)。任意线程可调(内部串行化)。
+    int (*register_system_association)(const char* ext);
+
+    // ---- v49: 查看器条目快照 (#2923 多页格式预览条, append-only) ----
+    // 返回当前查看器列表的 JSON 快照(静态 thread_local 缓冲, 立即拷贝):
+    //   {"count":N,"current":I,"entries":[{"src":"D:\\x\\a.pdf#p3","page":3},...]}
+    // 多页插件格式文件已展开为逐页虚拟条目(src 含 "#pN" 页键, page=页号,
+    // 普通条目 page=-1)。任意线程可调(内部经 mainThreadSync 主线程执行,
+    // 条目变更均发生在主线程)。
+    const char* (*get_viewer_entries)();
 
 } FccHostApi;
 

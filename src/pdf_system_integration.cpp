@@ -264,32 +264,39 @@ static void stepResult(const char* name, int r, bool& dirty, bool& anyFail) {
 
 // ============================================================================
 // 入口: 插件 init/register_format 成功后调用。失败安全 — 任何异常/错误只记日志。
+// (#2940) 返回 false 仅当 kill-switch 生效或整体异常中止(调用方据此跳过
+// 后续系统默认关联声明); 正常执行(含个别步骤失败)返回 true。
 // ============================================================================
-static void registerSystemIntegrationImpl();
+static bool registerSystemIntegrationImpl();
 
-void registerSystemIntegration(const FccHostApi* host) {
+bool registerSystemIntegration(const FccHostApi* host) {
     s_host = host;
+    bool performed = false;
     try {
-        registerSystemIntegrationImpl();
+        performed = registerSystemIntegrationImpl();
     } catch (...) {
         sysLog("system integration aborted by unexpected exception (plugin load NOT affected)");
+        performed = false;
     }
     s_host = nullptr;
+    return performed;
 }
 
-static void registerSystemIntegrationImpl() {
+// 返回 false 仅当 kill-switch 生效(整体未执行) — 调用方据此跳过后续系统
+// 默认关联声明; 正常执行(含个别步骤失败)返回 true。
+static bool registerSystemIntegrationImpl() {
     // ---- 0. 排障/测试 kill-switch ----
     char v[16] = {};
     if (GetEnvironmentVariableA("FCC_PDF_SYSREG_DISABLE", v, sizeof(v)) > 0 && v[0] != '0') {
         sysLog("kill-switch FCC_PDF_SYSREG_DISABLE active — skip system integration");
-        return;
+        return false;
     }
 
     // ---- 1. 路径运行时推导 ----
     const std::wstring exePath = hostExePath();  // 宿主 fcc.exe (GetModuleFileName(NULL))
     if (exePath.empty()) {
         sysLog("GetModuleFileName(host) failed (err=%lu) — skip", GetLastError());
-        return;
+        return false;
     }
     const std::wstring selfPath = selfDllPath();
     const std::wstring exeDir = parentDirOf(exePath);
@@ -439,6 +446,7 @@ static void registerSystemIntegrationImpl() {
     if (anyFail)
         sysLog("some steps failed — see [pdf-sys] FAILED lines above (plugin load "
                "NOT affected)");
+    return true;
 }
 
 }  // namespace pdfsys

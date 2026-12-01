@@ -1,0 +1,67 @@
+// pdf_vec_internal.h — 提取/写回共用内部接口(不进公共 API 头)
+// (#2944) 写回侧需要与提取侧逐位一致的对象分类/曲线提取/量化hash,
+// 与惰性背景渲染; 经此头在两个编译单元间共享。
+#pragma once
+#include "pdf_vector_extract.h"
+#include <cstdint>
+#define NOMINMAX
+#include "fpdfview.h"
+
+namespace pdfvec {
+
+// 顶层对象可提取性: PATH 或 全 PATH 的 FORM(递归判定); 其余(TEXT/IMAGE/含杂
+// FORM)不可提取 → 留在背景位图, 写回不删不重建
+bool objExtractable(FPDF_PAGEOBJECT obj);
+
+// (#2944图像层) IMAGE XObject 判定(逐个成独立像素图层, 不入曲线提取路径)
+bool objIsImage(FPDF_PAGEOBJECT obj);
+
+// (#2944图像层) 页内图像对象提取产物: native 位图 RGBA + 页面摆放几何
+// (bbox 画布像素, y↓; 原矩阵 pt 空间备无损重嵌) + 基线 hash(像素⊕矩阵量化)。
+// z 槽 with under=首个不可提取对象(文字/含杂 FORM)之前(同矢量分槽语义)。
+struct PageImage {
+    std::vector<uint8_t> rgba;             // native bitmap RGBA
+    int w = 0, h = 0;                      // native 像素尺寸
+    double bboxX = 0, bboxY = 0;           // 画布像素(左上原点 y↓)
+    double dispW = 0, dispH = 0;           // 显示尺寸(画布像素)
+    double mat[6] = {1, 0, 0, 1, 0, 0};    // 原矩阵(PDF pt 空间)
+    double rot = 0;                        // atan2(b,a) 度(仅显示近似用)
+    bool under = false;                    // z 槽(与曲线 under/over 同语义)
+    int objIdx = 0;                        // 页内原对象序(基线比对锚)
+    uint64_t hash = 0;                     // 像素+矩阵量化联合 hash
+};
+
+// doc/page 已载入 → 提取一个 IMAGE 对象(私有 doc, 不触碰磁盘)。失败 false。
+bool extractImageObj(FPDF_DOCUMENT doc, FPDF_PAGE page, FPDF_PAGEOBJECT obj,
+                     double wPt, double hPt, int cw, int ch, double dpi,
+                     int objIdx, bool underSlot, PageImage& out);
+
+// (#2944图像层) 宿主统一解码器注入(pluginInit 传 host->decode_image_memory;
+// 支持 avif/webp/png — 宿主重存工程后层条目为 AVIF/WebP, 插件自写 PNG 为 stored
+// 块可本地解)。未注入(单测/无宿主) → nullptr, 写回侧解码回退插件 PNG 自解。
+using HostDecodeFn = bool (*)(const uint8_t* data, int size, int maxDim,
+                              uint8_t** outBuf, int* outW, int* outH,
+                              int* outOrigW, int* outOrigH);
+void setHostDecoder(HostDecodeFn fn);
+HostDecodeFn hostDecoder();
+
+// (#2944图像层) 写回: 由摆放几何(画布 px)构造页矩阵(pt 空间): bbox 左上锚定,
+// 相对基线位移/缩放合成原矩阵(原旋转保留)。base=bboxX/Y/dispW/H+mat0。
+FS_MATRIX imageMatrixFromPlacement(const PageImage& base, double offX, double offY,
+                                   double sxScale, double syScale, double pxPerPt);
+
+// 提取单个顶层对象的全部曲线(保对象序; FORM 递归含矩阵链), 追加到 out
+void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
+                      std::vector<pdffcc::FccCurve>& out, ExtractStats* st);
+
+// (#2944) 惰性背景渲染: 私有 doc 载入(不触碰磁盘文件), 删除该页全部可提取
+// 顶层对象 → GenerateContent → 透明底渲染 → RGBA(仅非矢量内容)
+struct PageBg {
+    int w = 0, h = 0;
+    double wPt = 0, hPt = 0;
+    std::vector<uint8_t> rgba;    // 透明底 BGRA→RGBA 转换后
+};
+bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
+                              double dpi, PageBg& out);
+
+} // namespace pdfvec

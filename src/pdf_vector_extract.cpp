@@ -2,16 +2,22 @@
 // PDFium 对象遍历(PATH/FORM 递归) → 贝塞尔锚点采样 → fcc 曲线(填充/描边双层)
 // → 删除已提取对象 GenerateContent → 背景位图渲染(剥离矢量)
 #include "pdf_vector_extract.h"
+#include "pdf_vec_internal.h"
+#include "pdf_text_extract.h"   // (#2947) 文本层提取
 #include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <vector>
 #include <string>
 #include <mutex>
+#include <map>
+#include <set>
 #include <algorithm>
+#include <functional>
 #define NOMINMAX               // fpdfview.h → windows.h min/max 宏与 std::max 冲突
 #include "fpdfview.h"
 #include "fpdf_edit.h"
+#include "fpdf_text.h"         // (#2947) FPDFText_LoadPage/ClosePage
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -22,6 +28,7 @@ namespace pdfvec {
 static std::mutex s_defaultLock;
 static std::mutex* s_lock = &s_defaultLock;
 void setPdfiumLock(std::mutex* m) { s_lock = m ? m : &s_defaultLock; }
+std::mutex* pdfvecLock() { return s_lock; }
 // PDFium 懒初始化
 static bool s_pdfiumInitedLocal = false;
 void ensurePdfiumInit() {
@@ -232,17 +239,11 @@ void buildCurve(const SubPath& sp, pdffcc::FccCurve& c, double wPt, double hPt) 
 
 } // namespace
 
-// ------------------------------------------------ 主提取流程
-bool extractPdfPage(const std::string& pdfPath, int pageIndex,
-                    pdffcc::FccProject& outProj,
-                    const ExtractOptions& opt, ExtractStats* outStats) {
-    ExtractStats stats;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    // 读文件
+// ------------------------------------------------ PDF 字节载入(调用方自行持锁)
+static bool loadPdfBytes(const std::string& pdfPath, std::vector<uint8_t>& out) {
     FILE* f = nullptr;
-    std::wstring wpath;
 #ifdef _WIN32
+    std::wstring wpath;
     wpath.resize((size_t)MultiByteToWideChar(CP_UTF8, 0, pdfPath.c_str(), -1, nullptr, 0) - 1);
     MultiByteToWideChar(CP_UTF8, 0, pdfPath.c_str(), -1, wpath.data(), (int)wpath.size() + 1);
     f = _wfopen(wpath.c_str(), L"rb");
@@ -250,203 +251,752 @@ bool extractPdfPage(const std::string& pdfPath, int pageIndex,
     f = fopen(pdfPath.c_str(), "rb");
 #endif
     if (!f) return false;
-    std::vector<uint8_t> pdfBytes;
-    {
-        char buf[65536];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof buf, f)) > 0) pdfBytes.insert(pdfBytes.end(), buf, buf + n);
-        fclose(f);
-    }
-    if (pdfBytes.empty()) return false;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    return !out.empty();
+}
 
+// ------------------------------------------------ (#2944) 提取/写回共用内部接口
+// FORM 是否只含 PATH(递归; 全 PATH → 整体可提取重建, 含其他类型 → 留背景)
+static bool formOnlyPaths(FPDF_PAGEOBJECT form, int depth) {
+    if (depth > 8) return false;   // 病态嵌套护栏
+    int n = FPDFFormObj_CountObjects(form);
+    if (n <= 0) return true;
+    for (int i = 0; i < n; i++) {
+        FPDF_PAGEOBJECT c = FPDFFormObj_GetObject(form, (unsigned long)i);
+        if (!c) continue;
+        int t = FPDFPageObj_GetType(c);
+        if (t == FPDF_PAGEOBJ_FORM) {
+            if (!formOnlyPaths(c, depth + 1)) return false;
+        } else if (t != FPDF_PAGEOBJ_PATH) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool objExtractable(FPDF_PAGEOBJECT obj) {
+    int t = FPDFPageObj_GetType(obj);
+    if (t == FPDF_PAGEOBJ_PATH) return true;
+    if (t == FPDF_PAGEOBJ_FORM) return formOnlyPaths(obj, 0);
+    return false;
+}
+
+bool objIsImage(FPDF_PAGEOBJECT obj) {
+    return FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_IMAGE;
+}
+
+// (#2944图像层) 宿主解码器(写回侧重建被编辑图像层的像素来源)
+static HostDecodeFn s_hostDecode = nullptr;
+void setHostDecoder(HostDecodeFn fn) { s_hostDecode = fn; }
+HostDecodeFn hostDecoder() { return s_hostDecode; }
+
+// (#2944图像层) 位图格式 → RGBA
+static void bitmapToRgba(FPDF_BITMAP bmp, std::vector<uint8_t>& rgba, int& w, int& h) {
+    w = FPDFBitmap_GetWidth(bmp);
+    h = FPDFBitmap_GetHeight(bmp);
+    if (w <= 0 || h <= 0) { rgba.clear(); return; }
+    const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+    const int stride = FPDFBitmap_GetStride(bmp);
+    const int fmt = FPDFBitmap_GetFormat(bmp);
+    rgba.assign((size_t)w * h * 4, 0);
+    if (!src) return;
+    for (int y = 0; y < h; y++) {
+        const uint8_t* s = src + (size_t)y * stride;
+        uint8_t* d = rgba.data() + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            if (fmt == FPDFBitmap_Gray) {
+                d[0] = d[1] = d[2] = s[x]; d[3] = 255;
+            } else if (fmt == FPDFBitmap_BGR) {   // 3 字节/px(无alpha)
+                const uint8_t* p = s + (size_t)x * 3;
+                d[0] = p[2]; d[1] = p[1]; d[2] = p[0]; d[3] = 255;
+            } else {
+                const uint8_t* p = s + (size_t)x * 4;
+                d[0] = p[2]; d[1] = p[1]; d[2] = p[0];   // BGRA→RGBA
+                d[3] = (fmt == FPDFBitmap_BGRA) ? p[3] : 255;
+            }
+            d += 4;
+        }
+    }
+}
+
+// (#2944图像层) 提取一个 IMAGE 对象: native 位图 + 矩阵 → bbox(画布像素, y↓)。
+// GetBitmap 失败(如 SMask/滤镜特殊) → GetRenderedBitmap 回退(渲染终态含变换前
+// 的位图内容); 再失败 → false(该对象留 middle, 写回原样保留)。
+bool extractImageObj(FPDF_DOCUMENT doc, FPDF_PAGE page, FPDF_PAGEOBJECT obj,
+                     double wPt, double hPt, int cw, int ch, double dpi,
+                     int objIdx, bool underSlot, PageImage& out) {
+    out = PageImage();
+    out.objIdx = objIdx;
+    out.under = underSlot;
+    FPDF_BITMAP bmp = FPDFImageObj_GetBitmap(obj);
+    if (bmp) bitmapToRgba(bmp, out.rgba, out.w, out.h);
+    if (bmp) FPDFBitmap_Destroy(bmp);
+    if (out.rgba.empty() || out.w <= 0) {
+        bmp = FPDFImageObj_GetRenderedBitmap(doc, page, obj);
+        if (bmp) bitmapToRgba(bmp, out.rgba, out.w, out.h);
+        if (bmp) FPDFBitmap_Destroy(bmp);
+    }
+    if (out.rgba.empty() || out.w <= 0 || out.h <= 0) return false;
+    FS_MATRIX m;
+    if (!FPDFPageObj_GetMatrix(obj, &m)) { m.a = out.w; m.d = out.h; m.b = m.c = 0; m.e = m.f = 0; }
+    out.mat[0] = m.a; out.mat[1] = m.b; out.mat[2] = m.c; out.mat[3] = m.d;
+    out.mat[4] = m.e; out.mat[5] = m.f;
+    // 单位方形 → 矩阵 → 页 pt 空间四角, 取 bbox
+    double minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18;
+    const double cs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (auto& c : cs) {
+        double x = m.a * c[0] + m.c * c[1] + m.e;
+        double y = m.b * c[0] + m.d * c[1] + m.f;
+        minX = std::min(minX, x); maxX = std::max(maxX, x);
+        minY = std::min(minY, y); maxY = std::max(maxY, y);
+    }
+    const double pxPerPt = dpi / 72.0;
+    out.bboxX = minX * pxPerPt;
+    out.bboxY = ch - maxY * pxPerPt;          // pt(y↑左下) → 画布像素(y↓左上)
+    out.dispW = (maxX - minX) * pxPerPt;
+    out.dispH = (maxY - minY) * pxPerPt;
+    out.rot = std::atan2(m.b, m.a) * 180.0 / 3.14159265358979323846;
+    // 基线 hash: 像素内容 + 矩阵量化(×1e4) — 编辑/移动可检
+    uint64_t h = 0;
+    const uint8_t* p = out.rgba.data();
+    size_t n = out.rgba.size();
+    size_t step = n > 65536 ? n / 65536 : 1;   // 大位图采样(稳定性优先)
+    for (size_t i = 0; i < n; i += step) h = h * 131 + p[i];
+    auto qf = [](double v) { return (int64_t)(v * 10000.0 + (v >= 0 ? 0.5 : -0.5)); };
+    for (double v : out.mat) h = h * 131 + (uint64_t)qf(v);
+    out.hash = h;
+    return true;
+}
+
+// (#2944图像层) 写回页矩阵: 原矩阵叠加位移/缩放(绕 bbox 左上, 画布 px→pt)。
+FS_MATRIX imageMatrixFromPlacement(const PageImage& base, double offX, double offY,
+                                   double sxScale, double syScale, double pxPerPt) {
+    // 画布位移(px) → pt 位移(y↓ → pt y↑取负); 缩放以 bbox 左上为锚:
+    // M' = T(Δpt) · S(锚) · M
+    double dxPt = (offX - base.bboxX) / pxPerPt;
+    double dyPt = -(offY - base.bboxY) / pxPerPt;      // 画布 y↓, pt y↑
+    // bbox 左上 pt 坐标(原矩阵空间): 由 base.mat 变换 (0,1)(单位方形左上? pt
+    // y↑ 时左上=(0,1)) — 用四角 min/max 还原
+    double minX = 1e18, maxY = -1e18;
+    const double cs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (auto& c : cs) {
+        double x = base.mat[0] * c[0] + base.mat[2] * c[1] + base.mat[4];
+        double y = base.mat[1] * c[0] + base.mat[3] * c[1] + base.mat[5];
+        minX = std::min(minX, x); maxY = std::max(maxY, y);
+    }
+    // S_anchor ∘ M: 输出 pt 坐标绕 bbox 左上锚(minX,maxY)缩放(a,b,e 按 sxa; c,d,f 按 sya)
+    const double ax = minX, ay = maxY;
+    const double sxa = sxScale, sya = syScale;
+    FS_MATRIX r;
+    r.a = base.mat[0] * sxa; r.b = base.mat[1] * sxa;
+    r.c = base.mat[2] * sya; r.d = base.mat[3] * sya;
+    r.e = sxa * base.mat[4] + ax * (1.0 - sxa);
+    r.f = sya * base.mat[5] + ay * (1.0 - sya);
+    // 再叠加画布位移(→pt)
+    r.e += dxPt; r.f += dyPt;
+    return r;
+}
+
+// 提取单个顶层对象的全部曲线(保对象序; FORM 递归含矩阵链), 追加到 out
+void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
+                      std::vector<pdffcc::FccCurve>& out, ExtractStats* st) {
+    std::function<void(FPDF_PAGEOBJECT, const Mat&)> walk =
+        [&](FPDF_PAGEOBJECT o, const Mat& parent) {
+            int type = FPDFPageObj_GetType(o);
+            if (type == FPDF_PAGEOBJ_FORM) {
+                st->formObjects++;
+                FS_MATRIX fm;
+                Mat formM;
+                if (FPDFPageObj_GetMatrix(o, &fm)) formM = Mat::fromFs(fm);
+                Mat child = parent.mul(formM);
+                // FORM 内曲线已展平到顶层坐标(写回整删重建, stream 不持久化)
+                int n = FPDFFormObj_CountObjects(o);
+                for (int i = 0; i < n; i++) {
+                    FPDF_PAGEOBJECT c = FPDFFormObj_GetObject(o, (unsigned long)i);
+                    if (c) walk(c, child);
+                }
+                return;
+            }
+            if (type != FPDF_PAGEOBJ_PATH) {
+                st->ignoredObjects++;
+                return;
+            }
+            st->pathsExtracted++;
+            FS_MATRIX om;
+            Mat objM;
+            if (FPDFPageObj_GetMatrix(o, &om)) objM = Mat::fromFs(om);
+            Mat total = parent.mul(objM);
+            StyleInfo stInfo;
+            extractStyle(o, stInfo);
+            bool modeFill = stInfo.drawMode != FPDF_FILLMODE_NONE;
+            bool doFill = modeFill && stInfo.hasFill;
+            bool doStroke = stInfo.stroked && stInfo.hasStroke && stInfo.strokeWidthPt > 0.f;
+            std::vector<SubPath> subs;
+            extractSubPaths(o, total, subs);
+            for (const auto& sp : subs) {
+                if (sp.xs.size() < 2) continue;
+                if (sp.xs.size() < 3 && sp.closed) continue;  // 闭合需>=3
+                if (doFill && sp.xs.size() >= 3) {   // fill 隐式闭合也需>=3
+                    pdffcc::FccCurve c;
+                    buildCurve(sp, c, wPt, hPt);
+                    c.open = false;  // fill 隐式闭合
+                    if (c.isRect) st->rects++;
+                    c.fill = 1;
+                    c.c1[0] = (uint8_t)stInfo.fR; c.c1[1] = (uint8_t)stInfo.fG;
+                    c.c1[2] = (uint8_t)stInfo.fB; c.c1[3] = (uint8_t)stInfo.fA;
+                    c.c2[0] = c.c1[0]; c.c2[1] = c.c1[1];
+                    c.c2[2] = c.c1[2]; c.c2[3] = c.c1[3];
+                    c.line[0] = c.c1[0]; c.line[1] = c.c1[1];
+                    c.line[2] = c.c1[2]; c.line[3] = c.c1[3];
+                    out.push_back(std::move(c));
+                    st->curvesFill++;
+                }
+                if (doStroke) {
+                    pdffcc::FccCurve c;
+                    buildCurve(sp, c, wPt, hPt);
+                    c.fill = 0;
+                    c.line[0] = (uint8_t)stInfo.sR; c.line[1] = (uint8_t)stInfo.sG;
+                    c.line[2] = (uint8_t)stInfo.sB; c.line[3] = (uint8_t)stInfo.sA;
+                    c.size = std::max(0.5f, (float)(stInfo.strokeWidthPt * dpi / 72.0));
+                    out.push_back(std::move(c));
+                    st->curvesStroke++;
+                }
+            }
+        };
+    walk(obj, Mat());
+}
+
+// 惰性背景渲染: 私有 doc(不触碰磁盘文件), 删该页全部可提取顶层对象 →
+// GenerateContent → 透明底渲染 → RGBA(仅非矢量内容: 文字/图像/含杂FORM)
+bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
+                               double dpi, PageBg& out) {
+    out = PageBg();
+    std::vector<uint8_t> pdfBytes;
+    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
+    std::lock_guard<std::mutex> lk(*s_lock);
+    ensurePdfiumInit();
     FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
     if (!doc) return false;
+    FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
+    if (!page) { FPDF_CloseDocument(doc); return false; }
     bool ok = false;
     do {
-        int pageCount = FPDF_GetPageCount(doc);
-        if (pageIndex < 0 || pageIndex >= pageCount) break;
-        FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
-        if (!page) break;
         const double wPt = FPDF_GetPageWidth(page);
         const double hPt = FPDF_GetPageHeight(page);
-        if (wPt <= 0 || hPt <= 0) { FPDF_ClosePage(page); break; }
+        if (wPt <= 0 || hPt <= 0) break;
+        int cw = (int)(wPt * dpi / 72.0 + 0.5);
+        int ch = (int)(hPt * dpi / 72.0 + 0.5);
+        if (cw < 1) cw = 1;
+        if (ch < 1) ch = 1;
+        int n = FPDFPage_CountObjects(page);
+        // (#2944图像层) bg = 剩余内容(含杂 FORM): 矢量/已成层图像/文本(#2947文本层
+        // 化, 需求⑧)一律删除 → 背景位图只含图像等非文字非矢量内容之外的部分。
+        // 先收集再删除 — 边删边按索引取对象会因列表左移跳过对象(旧 bug: bg 残留矢量)
+        std::vector<FPDF_PAGEOBJECT> toRemove;
+        for (int i = 0; i < n; i++) {
+            FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+            if (obj && (objExtractable(obj) || objIsImage(obj) ||
+                        FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_TEXT))   // (#2947)
+                toRemove.push_back(obj);
+        }
+        int removed = 0;
+        for (FPDF_PAGEOBJECT o : toRemove)
+            if (FPDFPage_RemoveObject(page, o)) removed++;
+        if (removed > 0 && !FPDFPage_GenerateContent(page)) break;
+        FPDF_BITMAP bmp = FPDFBitmap_Create(cw, ch, 1);  // BGRA(带alpha)
+        if (!bmp) break;
+        FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0x00000000);  // 透明底
+        FPDF_RenderPageBitmap(bmp, page, 0, 0, cw, ch, 0, FPDF_ANNOT);
+        const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+        const int stride = FPDFBitmap_GetStride(bmp);
+        out.w = cw; out.h = ch; out.wPt = wPt; out.hPt = hPt;
+        out.rgba.resize((size_t)cw * ch * 4);
+        if (src) {
+            for (int y = 0; y < ch; y++) {
+                const uint8_t* s = src + (size_t)y * stride;
+                uint8_t* d = out.rgba.data() + (size_t)y * cw * 4;
+                for (int x = 0; x < cw; x++) {
+                    d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+                    s += 4; d += 4;
+                }
+            }
+        }
+        FPDFBitmap_Destroy(bmp);
+        ok = true;
+    } while (false);
+    FPDF_ClosePage(page);
+    FPDF_CloseDocument(doc);
+    return ok;
+}
+
+namespace {
+
+// ------------------------------------------------ 单页提取产物
+struct PageExtract {
+    int cw = 0, ch = 0;              // 画布像素(dpi 换算)
+    double wPt = 0, hPt = 0;         // 页 pt 尺寸(曲线归一化基准; 写回还原用)
+    // (#2944 z序) 分槽曲线: under=首个非矢量对象之前的矢量(页底), over=其后全部
+    // 矢量。层序(底→顶): [底层矢量][PDF背景(透明,仅非矢量内容)][矢量]
+    std::vector<pdffcc::FccCurve> underCurves, overCurves;
+    std::vector<uint64_t> underObjHashes, overObjHashes;   // 顶层对象量化hash(z序)
+    // (#2944图像层) 页内 IMAGE 对象逐个独立像素层(按对象序; under=首个非矢量前)
+    std::vector<PageImage> images;
+    // (#2947文本层) 顶层 TEXT 对象提取 run(按对象 z 序; objIndex/hash/cps/
+    // origins/字体样式快照)。写回据此匹配自有对象与重建。
+    std::vector<pdftxt::ExtractedRun> textRuns;
+    int firstUnderTextIdx = -1;       // under 槽文本对象序(首个分界对象为文本时; -1=无)
+    std::vector<uint8_t> bgRgba;     // 透明底背景位图(仅非矢量内容); 空=未渲染
+    ExtractStats stats;
+};
+
+// doc 已载入 → 提取一页。renderBg=false: 只取曲线(不删对象/不重建内容流/不渲背景)
+bool extractPageFromDoc(FPDF_DOCUMENT doc, int pageIndex, const ExtractOptions& opt,
+                        bool renderBg, PageExtract& pe) {
+    pe = PageExtract();
+    FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
+    if (!page) return false;
+    bool ok = false;
+    do {
+        const double wPt = FPDF_GetPageWidth(page);
+        const double hPt = FPDF_GetPageHeight(page);
+        if (wPt <= 0 || hPt <= 0) break;
         int cw = (int)(wPt * opt.dpi / 72.0 + 0.5);
         int ch = (int)(hPt * opt.dpi / 72.0 + 0.5);
         if (cw < 1) cw = 1;
         if (ch < 1) ch = 1;
         if (cw > opt.maxPixels) cw = opt.maxPixels;
         if (ch > opt.maxPixels) ch = opt.maxPixels;
+        pe.cw = cw; pe.ch = ch; pe.wPt = wPt; pe.hPt = hPt;
 
-        // ---- 遍历提取(顶层+FORM 递归) ----
-        std::vector<pdffcc::FccCurve> fillCurves, strokeCurves;
-        std::vector<RemoveRec> removes;
-        // 递归 lambda: parent = 外层矩阵链
-        struct Walker {
-            std::vector<pdffcc::FccCurve>* fillC;
-            std::vector<pdffcc::FccCurve>* strokeC;
-            std::vector<RemoveRec>* rem;
-            ExtractStats* st;
-            double wPt, hPt;
-            double dpi;
-            void walk(FPDF_PAGEOBJECT obj, const Mat& parent, FPDF_PAGEOBJECT formOwner, int index) {
-                int type = FPDFPageObj_GetType(obj);
-                if (type == FPDF_PAGEOBJ_FORM) {
-                    st->formObjects++;
-                    FS_MATRIX fm;
-                    Mat formM;
-                    if (FPDFPageObj_GetMatrix(obj, &fm)) formM = Mat::fromFs(fm);
-                    Mat child = parent.mul(formM);
-                    int n = FPDFFormObj_CountObjects(obj);
-                    for (int i = 0; i < n; i++) {
-                        FPDF_PAGEOBJECT c = FPDFFormObj_GetObject(obj, (unsigned long)i);
-                        if (c) walk(c, child, obj, i);
-                    }
-                    // FORM 自身不删除(内部对象逐个删)
-                    return;
-                }
-                if (type != FPDF_PAGEOBJ_PATH) {
-                    st->ignoredObjects++;
-                    return;
-                }
-                // PATH: 提取
-                st->pathsExtracted++;
-                FS_MATRIX om;
-                Mat objM;
-                if (FPDFPageObj_GetMatrix(obj, &om)) objM = Mat::fromFs(om);
-                Mat total = parent.mul(objM);
-                StyleInfo stInfo;
-                extractStyle(obj, stInfo);
-                bool modeFill = stInfo.drawMode != FPDF_FILLMODE_NONE;
-                bool doFill = modeFill && stInfo.hasFill;
-                bool doStroke = stInfo.stroked && stInfo.hasStroke && stInfo.strokeWidthPt > 0.f;
-                std::vector<SubPath> subs;
-                extractSubPaths(obj, total, subs);
-                for (const auto& sp : subs) {
-                    if (sp.xs.size() < 2) continue;
-                    if (sp.xs.size() < 3 && sp.closed) continue;  // 闭合需>=3
-                    if (doFill && sp.xs.size() >= 3) {   // fill 隐式闭合也需>=3
-                        pdffcc::FccCurve c;
-                        buildCurve(sp, c, wPt, hPt);
-                        c.open = false;  // fill 隐式闭合
-                        if (c.isRect) st->rects++;
-                        c.fill = 1;
-                        c.c1[0] = (uint8_t)stInfo.fR; c.c1[1] = (uint8_t)stInfo.fG;
-                        c.c1[2] = (uint8_t)stInfo.fB; c.c1[3] = (uint8_t)stInfo.fA;
-                        c.c2[0] = c.c1[0]; c.c2[1] = c.c1[1];
-                        c.c2[2] = c.c1[2]; c.c2[3] = c.c1[3];
-                        c.line[0] = c.c1[0]; c.line[1] = c.c1[1];
-                        c.line[2] = c.c1[2]; c.line[3] = c.c1[3];
-                        fillC->push_back(std::move(c));
-                        st->curvesFill++;
-                    }
-                    if (doStroke) {
-                        pdffcc::FccCurve c;
-                        buildCurve(sp, c, wPt, hPt);
-                        c.fill = 0;
-                        c.line[0] = (uint8_t)stInfo.sR; c.line[1] = (uint8_t)stInfo.sG;
-                        c.line[2] = (uint8_t)stInfo.sB; c.line[3] = (uint8_t)stInfo.sA;
-                        c.size = std::max(0.5f, (float)(stInfo.strokeWidthPt * dpi / 72.0));
-                        strokeC->push_back(std::move(c));
-                        st->curvesStroke++;
-                    }
-                }
-                rem->push_back({obj, formOwner});
-            }
-        } walker{&fillCurves, &strokeCurves, &removes, &stats, wPt, hPt, opt.dpi};
+        // ---- (#2944 z序) 顶层对象按序分槽提取 ----
+        // under = 首个非矢量对象之前的矢量(页底, 典型=全页白底矩形);
+        // over = 其后全部矢量。图像对象(#2944图像层)逐个独立像素层, 自身也构成
+        // z 槽分界(其后矢量进 over)。层序(底→顶):
+        //   [底层矢量][under图像][PDF背景][over图像][矢量] 保 z 序。
+        struct ObjRec { FPDF_PAGEOBJECT obj; uint64_t hash; };
+        std::vector<ObjRec> underObjs, overObjs;
+        std::vector<FPDF_PAGEOBJECT> imageObjs;   // 已成层的图像对象(背景渲染前删除)
+        std::vector<FPDF_PAGEOBJECT> textObjs;    // (#2947) 顶层 TEXT 对象(成文本层+背景剥离)
+        bool seenOther = false;
         int topCount = FPDFPage_CountObjects(page);
         for (int i = 0; i < topCount; i++) {
             FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
-            if (obj) walker.walk(obj, Mat(), nullptr, i);
-        }
-        // 无任何可转换矢量 → 空曲线层也产出(背景+空层), 仍算成功
-        // ---- 删除(句柄直接删: 先 FORM 内, 后顶层) ----
-        {
-            for (const auto& r : removes)
-                if (r.form && FPDFFormObj_RemoveObject(r.form, r.obj)) stats.pathsRemoved++;
-            for (const auto& r : removes)
-                if (!r.form && FPDFPage_RemoveObject(page, r.obj)) stats.pathsRemoved++;
-        }
-        // ---- 重建内容流(背景剥离矢量) ----
-        if (!FPDFPage_GenerateContent(page)) {
-            FPDF_ClosePage(page);
-            break;
-        }
-        // ---- 背景渲染 ----
-        std::vector<uint8_t> bgRgba;
-        if (opt.includeBackground) {
-            FPDF_BITMAP bmp = FPDFBitmap_Create(cw, ch, 0);  // BGRx
-            if (bmp) {
-                FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0xFFFFFFFF);  // 透明区衬白
-                FPDF_RenderPageBitmap(bmp, page, 0, 0, cw, ch, 0, FPDF_ANNOT);
-                const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
-                const int stride = FPDFBitmap_GetStride(bmp);
-                bgRgba.resize((size_t)cw * ch * 4);
-                if (src) {
-                    for (int y = 0; y < ch; y++) {
-                        const uint8_t* s = src + (size_t)y * stride;
-                        uint8_t* d = bgRgba.data() + (size_t)y * cw * 4;
-                        for (int x = 0; x < cw; x++) {
-                            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255;
-                            s += 4; d += 4;
-                        }
-                    }
+            if (!obj) continue;
+            if (objIsImage(obj)) {
+                // (#2944图像层) 独立像素图层; 提取失败(特殊滤镜/SMask) → 留背景位图
+                PageImage im;
+                if (extractImageObj(doc, page, obj, wPt, hPt, cw, ch, opt.dpi, i,
+                                    !seenOther, im)) {
+                    pe.images.push_back(std::move(im));
+                    imageObjs.push_back(obj);
+                    pe.stats.imagesExtracted++;
+                } else {
+                    pe.stats.ignoredObjects++;
                 }
-                FPDFBitmap_Destroy(bmp);
+                seenOther = true;
+                continue;
+            }
+            if (FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_TEXT) {
+                // (#2947文本层) 顶层 TEXT 对象: 成文本层(内容在遍历后统一提取);
+                // 保持 z 分界语义(文本之后矢量进 over), 背景剥离时删除。
+                // 首个分界对象为文本 → 该文本属 under 槽(底层矢量之上/其余内容之下)
+                if (!seenOther) pe.firstUnderTextIdx = i;
+                textObjs.push_back(obj);
+                seenOther = true;
+                continue;
+            }
+            if (!objExtractable(obj)) { seenOther = true; pe.stats.ignoredObjects++; continue; }
+            std::vector<pdffcc::FccCurve> objCurves;
+            extractObjCurves(obj, wPt, hPt, opt.dpi, objCurves, &pe.stats);
+            uint64_t h = pdffcc::fccCurvesQuantHash(objCurves);
+            ObjRec rec{obj, h};
+            if (seenOther) {
+                pe.overCurves.insert(pe.overCurves.end(),
+                                     std::make_move_iterator(objCurves.begin()),
+                                     std::make_move_iterator(objCurves.end()));
+                pe.overObjHashes.push_back(h);
+                overObjs.push_back(rec);
+            } else {
+                pe.underCurves.insert(pe.underCurves.end(),
+                                      std::make_move_iterator(objCurves.begin()),
+                                      std::make_move_iterator(objCurves.end()));
+                pe.underObjHashes.push_back(h);
+                underObjs.push_back(rec);
             }
         }
-        // ---- 组装工程 ----
-        outProj = pdffcc::FccProject();
-        outProj.canvasW = cw;
-        outProj.canvasH = ch;
-        if (!bgRgba.empty()) {
-            pdffcc::FccLayer bg;
-            bg.name = "PDF 背景";
-            bg.type = "normal";
-            bg.rgba = std::move(bgRgba);
-            outProj.layers.push_back(std::move(bg));
+        // ---- (#2947文本层) 顶层 TEXT → run(⚠️ textpage 存活期内完成全部对象侧调用;
+        // 且必须在任何 RemoveObject 之前 — objIndex/对象指针此刻有效) ----
+        if (!textObjs.empty()) {
+            std::set<FPDF_PAGEOBJECT> topText(textObjs.begin(), textObjs.end());
+            FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
+            if (tp) {
+                pdftxt::PageText ptxt;
+                pdftxt::TextExtractStats tst;
+                pdftxt::extractLoadedPageText(page, tp, ptxt, &tst);
+                for (const auto& r : ptxt.runs)
+                    if (r.liveObj && topText.count(r.liveObj))
+                        pe.textRuns.push_back(r);
+                FPDFText_ClosePage(tp);
+                // liveObj 仅本页存活期内有效; 建层只用水久数据, 清指针防误用
+                // (写回侧从自己的 doc 载入重提 live runs)
+                for (auto& r : pe.textRuns) r.liveObj = nullptr;
+            }
         }
-        if (!fillCurves.empty()) {
-            pdffcc::FccLayer l;
-            l.name = "矢量填充";
-            l.type = "curve";
-            l.vectorMode = true;
-            l.curves = std::move(fillCurves);
-            outProj.layers.push_back(std::move(l));
+        // ---- 背景位图(仅需要背景的页): 删全部可提取顶层对象 + 已成层图像对象 →
+        // 透明底渲染。(#2944图像层) bg = 剩余内容(含杂 FORM/提取失败图像),
+        // 独立成层的图像不再进 bg(避免双重显示); (#2947) 文本成层后同样剥离(需求⑧)。
+        if (renderBg) {
+            for (const auto& r : underObjs)
+                if (FPDFPage_RemoveObject(page, r.obj)) pe.stats.pathsRemoved++;
+            for (const auto& r : overObjs)
+                if (FPDFPage_RemoveObject(page, r.obj)) pe.stats.pathsRemoved++;
+            for (FPDF_PAGEOBJECT o : imageObjs) FPDFPage_RemoveObject(page, o);
+            for (FPDF_PAGEOBJECT o : textObjs) FPDFPage_RemoveObject(page, o);   // (#2947) 文本剥离
+            if (!FPDFPage_GenerateContent(page)) break;
+            if (opt.includeBackground) {
+                FPDF_BITMAP bmp = FPDFBitmap_Create(cw, ch, 1);  // BGRA(带alpha)
+                if (bmp) {
+                    FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0x00000000);  // 透明底
+                    FPDF_RenderPageBitmap(bmp, page, 0, 0, cw, ch, 0, FPDF_ANNOT);
+                    const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+                    const int stride = FPDFBitmap_GetStride(bmp);
+                    pe.bgRgba.resize((size_t)cw * ch * 4);
+                    if (src) {
+                        for (int y = 0; y < ch; y++) {
+                            const uint8_t* s = src + (size_t)y * stride;
+                            uint8_t* d = pe.bgRgba.data() + (size_t)y * cw * 4;
+                            for (int x = 0; x < cw; x++) {
+                                d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+                                s += 4; d += 4;
+                            }
+                        }
+                    }
+                    FPDFBitmap_Destroy(bmp);
+                }
+            }
         }
-        if (!strokeCurves.empty()) {
-            pdffcc::FccLayer l;
-            l.name = "矢量描边";
-            l.type = "curve";
-            l.vectorMode = true;
-            l.curves = std::move(strokeCurves);
-            outProj.layers.push_back(std::move(l));
-        }
-        // 无层兜底: 空背景层(合法工程)
-        if (outProj.layers.empty()) {
-            pdffcc::FccLayer bg;
-            bg.name = "PDF 背景";
-            bg.type = "normal";
-            bg.rgba.assign((size_t)cw * ch * 4, 255);
-            outProj.layers.push_back(std::move(bg));
-        }
-        // metadata(写回闭环): 路径转正斜杠避免 JSON 转义
-        {
-            std::string p = pdfPath;
-            for (auto& ch : p) if (ch == '\\') ch = '/';
-            char mbuf[64];
-            snprintf(mbuf, sizeof mbuf, "%.1f", opt.dpi);
-            outProj.metadataJson = "{\"pdf_edit_source\":\"" + p +
-                "\",\"pdf_page\":" + std::to_string(pageIndex) +
-                ",\"pdf_dpi\":" + mbuf +
-                ",\"pdf_canvas_pt_w\":" + std::to_string((int)(wPt + 0.5)) +
-                ",\"pdf_canvas_pt_h\":" + std::to_string((int)(hPt + 0.5)) + "}";
-        }
-        FPDF_ClosePage(page);
+        pe.stats.pagesExtracted++;
         ok = true;
     } while (false);
-    FPDF_CloseDocument(doc);
-    if (outStats) *outStats = stats;
+    FPDF_ClosePage(page);
     return ok;
+}
+
+// 页产物 → 工程图层。(#2944 z序) 层序(底→顶): 底层矢量(under) → under 图像层
+// → PDF背景(透明, 仅剩余非矢量内容) → over 图像层 → 矢量(over); 层名自动含页 id
+// 前缀 "P{n+1} ", page=0-based 归宿属性(写回分发依据)。写回按层序重建 z。
+// (#2944图像层) 图像层 = 原生位图(w/h) + 该页画布 px 摆放(offX/offY/scale)+
+// 自有标记(基线 hash/bbox/原矩阵); 混合尺寸页的摆放由调用方换算到工程画布基准。
+void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx) {
+    std::string pfx = "P" + std::to_string(pageIdx + 1) + " ";
+    if (!pe.underCurves.empty()) {
+        pdffcc::FccLayer l;
+        l.name = pfx + "底层矢量";
+        l.type = "curve";
+        l.page = pageIdx;
+        l.vectorMode = true;
+        l.curves = std::move(pe.underCurves);
+        proj.layers.push_back(std::move(l));
+    }
+    // (#2944图像层) 页内连续编号(k=对象序+1, under/over 共用同一计数)
+    auto makeImageLayer = [&](const PageImage& im, int k) {
+        pdffcc::FccLayer l;
+        l.name = pfx + "图像" + std::to_string(k);
+        l.type = "normal";
+        l.page = pageIdx;
+        l.image = true;
+        l.rgba = im.rgba;      // 原生位图 RGBA(不缩放到画布, 保分辨率)
+        l.w = im.w; l.h = im.h;
+        l.offX = std::floor(im.bboxX);   // 基线页签名口径=int floor(x/y 持久化精度)
+        l.offY = std::floor(im.bboxY);
+        l.scaleX = im.w > 0 ? im.dispW / (double)im.w : 1.0;
+        l.scaleY = im.h > 0 ? im.dispH / (double)im.h : 1.0;
+        l.rotation = im.rot;
+        char buf[192];
+        l.imgHash = pdffcc::sigToHex(im.hash);
+        l.imgBaseOffX = l.offX; l.imgBaseOffY = l.offY;
+        l.imgBaseScaleX = l.scaleX; l.imgBaseScaleY = l.scaleY;
+        snprintf(buf, sizeof buf, "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f",
+                 im.mat[0], im.mat[1], im.mat[2], im.mat[3], im.mat[4], im.mat[5]);
+        l.imgMat = buf;
+        return l;
+    };
+    for (size_t i = 0; i < pe.images.size(); i++)
+        if (pe.images[i].under)
+            proj.layers.push_back(makeImageLayer(pe.images[i], (int)i + 1));
+    if (!pe.bgRgba.empty()) {
+        pdffcc::FccLayer bg;
+        bg.name = pfx + "PDF 背景";
+        bg.type = "normal";
+        bg.page = pageIdx;
+        bg.rgba = std::move(pe.bgRgba);
+        proj.layers.push_back(std::move(bg));
+    }
+    for (size_t i = 0; i < pe.images.size(); i++)
+        if (!pe.images[i].under)
+            proj.layers.push_back(makeImageLayer(pe.images[i], (int)i + 1));
+    if (!pe.overCurves.empty()) {
+        pdffcc::FccLayer l;
+        l.name = pfx + "矢量";
+        l.type = "curve";
+        l.page = pageIdx;
+        l.vectorMode = true;
+        l.curves = std::move(pe.overCurves);
+        proj.layers.push_back(std::move(l));
+    }
+}
+
+// (#2947文本层) TEXT run → 独立文本层按 z 序槽位插入(单页/全页提取路径共用)。
+// 槽位(近似 z): under(首个分界对象=文本) → 底层矢量层后; over 且 run 之下
+// 成层图像数 k <= under 图像数 → bg 层后; k > under 图像数 → 第 k 个图像层后。
+// 名: "P{n} 文本"(单槽) / "P{n} 文本{m}"(多槽, m 按 z 序 1 起)。
+void insertTextLayers(pdffcc::FccProject& pageProj, const PageExtract& pe,
+                      int pageIdx, const ExtractOptions& opt) {
+    if (pe.textRuns.empty()) return;
+    int m = 0;                       // under 图像数
+    for (const auto& im : pe.images) if (im.under) m++;
+    int bgIdx = -1;                  // bg 层 = 首个非 image 非 curve 层
+    for (size_t li = 0; li < pageProj.layers.size(); li++) {
+        const pdffcc::FccLayer& fl = pageProj.layers[li];
+        if (fl.image || fl.type == "curve") continue;
+        bgIdx = (int)li;
+        break;
+    }
+    const int slots = (int)pe.textRuns.size();
+    for (int ri = slots - 1; ri >= 0; ri--) {   // 高→低插入, 免索引漂移
+        const pdftxt::ExtractedRun& r = pe.textRuns[ri];
+        int k = 0;                   // run 之下(z 序更小)的成层图像数
+        for (const auto& im : pe.images) if (im.objIdx < r.objIndex) k++;
+        int pos = (int)pageProj.layers.size();
+        if (r.objIndex == pe.firstUnderTextIdx) {
+            pos = (!pageProj.layers.empty() &&
+                   pageProj.layers[0].type == "curve") ? 1 : 0;
+        } else if (k <= m) {
+            pos = (bgIdx >= 0) ? bgIdx + 1 : (int)pageProj.layers.size();
+        } else {
+            int seen = 0;
+            for (size_t li = 0; li < pageProj.layers.size(); li++)
+                if (pageProj.layers[li].image && ++seen == k) {
+                    pos = (int)li + 1;
+                    break;
+                }
+        }
+        pdffcc::FccLayer tl;
+        tl.name = "P" + std::to_string(pageIdx + 1) + " 文本" +
+                  (slots > 1 ? std::to_string(ri + 1) : "");
+        tl.type = "text";
+        tl.page = pageIdx;
+        tl.w = pe.cw;
+        tl.h = pe.ch;
+        std::vector<pdftxt::TextBox> tbs(1,
+            pdftxt::runToTextBox(r, pe.wPt, pe.hPt, opt.dpi));
+        tl.textboxes = pdftxt::encodeTextBoxesAttr(tbs);
+        pageProj.layers.insert(pageProj.layers.begin() + pos, std::move(tl));
+    }
+}
+
+// 工程 metadata(写回闭环): 路径转正斜杠避免 JSON 转义; extraJson 为附加键串
+// ("" = 单页工程旧键集; (#2944) 全页工程附 ",\"pdf_all_pages\":1,\"pdf_pages\":[...]")
+std::string buildMetadata(const std::string& pdfPath, int page, double dpi,
+                          double wPt, double hPt, const std::string& extraJson) {
+    std::string p = pdfPath;
+    for (auto& c : p) if (c == '\\') c = '/';
+    char mbuf[64];
+    snprintf(mbuf, sizeof mbuf, "%.1f", dpi);
+    return "{\"fcc_edit_source\":\"" + p +
+        "\",\"pdf_page\":" + std::to_string(page) +
+        ",\"pdf_dpi\":" + mbuf +
+        ",\"pdf_canvas_pt_w\":" + std::to_string((int)(wPt + 0.5)) +
+        ",\"pdf_canvas_pt_h\":" + std::to_string((int)(hPt + 0.5)) +
+        extraJson + "}";
+}
+
+} // namespace
+
+// ------------------------------------------------ 主提取流程(单页)
+bool extractPdfPage(const std::string& pdfPath, int pageIndex,
+                    pdffcc::FccProject& outProj,
+                    const ExtractOptions& opt, ExtractStats* outStats) {
+    std::vector<uint8_t> pdfBytes;
+    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
+    std::lock_guard<std::mutex> lk(*s_lock);
+    ensurePdfiumInit();
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
+    if (!doc) return false;
+    PageExtract pe;
+    // 无层兜底也须有效画布 → extractPageFromDoc 失败即整体失败
+    bool ok = extractPageFromDoc(doc, pageIndex, opt, true, pe);
+    FPDF_CloseDocument(doc);
+    if (!ok) {
+        fprintf(stderr, "[pdf-extract] 页提取失败: %s page=%d\n", pdfPath.c_str(), pageIndex);
+        if (outStats) *outStats = pe.stats;
+        return false;
+    }
+    outProj = pdffcc::FccProject();
+    outProj.canvasW = pe.cw;
+    outProj.canvasH = pe.ch;
+    pdffcc::FccProject pageProj;
+    appendPageLayers(pageProj, pe, pageIndex);
+    insertTextLayers(pageProj, pe, pageIndex, opt);   // (#2947) 单页路径同样成文本层
+    outProj.layers = std::move(pageProj.layers);
+    // 无层兜底: 空背景层(合法工程)
+    if (outProj.layers.empty()) {
+        pdffcc::FccLayer bg;
+        bg.name = "P" + std::to_string(pageIndex + 1) + " PDF 背景";
+        bg.type = "normal";
+        bg.page = pageIndex;
+        bg.rgba.assign((size_t)outProj.canvasW * outProj.canvasH * 4, 255);
+        outProj.layers.push_back(std::move(bg));
+    }
+    // (#2944 写回基线) 单页模式同键(页签名+captured 对象 hash+captured 图像 hash)
+    std::string olist;
+    for (uint64_t h : pe.underObjHashes)
+        olist += (olist.empty() ? "" : ";") + pdffcc::sigToHex(h);
+    for (uint64_t h : pe.overObjHashes)
+        olist += (olist.empty() ? "" : ";") + pdffcc::sigToHex(h);
+    std::string ilist;   // (#2944图像层) 已成层图像对象 hash(未成层者不在基线=不动)
+    for (const auto& l : outProj.layers)
+        if (l.image && !l.imgHash.empty())
+            ilist += (ilist.empty() ? "" : ";") + l.imgHash;
+    outProj.metadataJson = buildMetadata(pdfPath, pageIndex, opt.dpi, pe.wPt, pe.hPt,
+        ",\"pdf_page_sigs\":\"" + std::to_string(pageIndex) + ":" +
+            pdffcc::sigToHex(pdffcc::fccPageSigFromLayers(outProj.layers)) + "\"" +
+        ",\"pdf_obj_sigs\":\"" + std::to_string(pageIndex) + ":" + olist + "\"" +
+        ",\"pdf_img_sigs\":\"" + std::to_string(pageIndex) + ":" + ilist + "\"");
+    if (outStats) *outStats = pe.stats;
+    return true;
+}
+
+// ------------------------------------------------ (#2944) 全页提取 → 单一编辑工程
+bool extractPdfAllPages(const std::string& pdfPath, int entryPage,
+                        pdffcc::FccProject& outProj,
+                        const ExtractOptions& opt, ExtractStats* outStats) {
+    std::vector<uint8_t> pdfBytes;
+    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
+    std::lock_guard<std::mutex> lk(*s_lock);
+    ensurePdfiumInit();
+    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
+    if (!doc) return false;
+    int pageCount = FPDF_GetPageCount(doc);
+    if (pageCount <= 0) { FPDF_CloseDocument(doc); return false; }
+    if (entryPage < 0 || entryPage >= pageCount) entryPage = 0;
+
+    outProj = pdffcc::FccProject();
+    ExtractStats total;
+    std::string pagesJson;
+    std::string pageSigs, objSigs, imgSigs;
+    std::string textSigs;   // (#2944 写回基线) 页签名+captured 对象/图像 hash
+    // (#2944图像层) 逐页画布 px(混合尺寸页摆放换算到工程画布基准用)
+    std::vector<std::pair<int, int>> pageCanvas(pageCount, {0, 0});
+    bool haveCanvas = false, haveGeom = false;
+    int fbCw = 0, fbCh = 0;
+    double entryWPt = 0, entryHPt = 0;
+    for (int p = 0; p < pageCount; p++) {
+        PageExtract pe;
+        // 背景位图只给 entryPage(=画布尺寸页); 其余页惰性(编辑器显示时向插件请求)
+        if (!extractPageFromDoc(doc, p, opt, p == entryPage, pe)) {
+            total.pagesFailed++;
+            continue;
+        }
+        total.pathsExtracted += pe.stats.pathsExtracted;
+        total.pathsRemoved += pe.stats.pathsRemoved;
+        total.curvesFill += pe.stats.curvesFill;
+        total.curvesStroke += pe.stats.curvesStroke;
+        total.rects += pe.stats.rects;
+        total.formObjects += pe.stats.formObjects;
+        total.ignoredObjects += pe.stats.ignoredObjects;
+        total.imagesExtracted += pe.stats.imagesExtracted;
+        total.pagesExtracted += pe.stats.pagesExtracted;
+        pageCanvas[p] = {pe.cw, pe.ch};
+        if (!haveGeom) {
+            haveGeom = true; fbCw = pe.cw; fbCh = pe.ch; entryWPt = pe.wPt; entryHPt = pe.hPt;
+        }
+        if (p == entryPage) {
+            haveCanvas = true;
+            outProj.canvasW = pe.cw; outProj.canvasH = pe.ch;
+            entryWPt = pe.wPt; entryHPt = pe.hPt;
+        }
+        pdffcc::FccProject pageProj;
+        appendPageLayers(pageProj, pe, p);
+        // ---- (#2947文本层) 顶层 TEXT run → 独立文本层(共用 insertTextLayers) ----
+        insertTextLayers(pageProj, pe, p, opt);
+        std::string tlist;
+        for (const auto& r : pe.textRuns)
+            tlist += (tlist.empty() ? "" : ";") + pdffcc::sigToHex(r.hash);
+        if (!tlist.empty())
+            textSigs += (textSigs.empty() ? "" : ",") + std::to_string(p) + ":" + tlist;
+        std::string olist;
+        for (uint64_t h : pe.underObjHashes)
+            olist += (olist.empty() ? "" : ";") + pdffcc::sigToHex(h);
+        for (uint64_t h : pe.overObjHashes)
+            olist += (olist.empty() ? "" : ";") + pdffcc::sigToHex(h);
+        objSigs += (objSigs.empty() ? "" : ",") + std::to_string(p) + ":" + olist;
+        // (#2944图像层) 已成层图像对象 hash 基线(未成层的图像对象写回不动)
+        std::string ilist;
+        for (const auto& l : pageProj.layers)
+            if (l.image && !l.imgHash.empty())
+                ilist += (ilist.empty() ? "" : ";") + l.imgHash;
+        imgSigs += (imgSigs.empty() ? "" : ",") + std::to_string(p) + ":" + ilist;
+        outProj.layers.insert(outProj.layers.end(),
+                              std::make_move_iterator(pageProj.layers.begin()),
+                              std::make_move_iterator(pageProj.layers.end()));
+        if (!pagesJson.empty()) pagesJson += ",";
+        pagesJson += "{\"p\":" + std::to_string(p) +
+            ",\"w\":" + std::to_string((int)(pe.wPt + 0.5)) +
+            ",\"h\":" + std::to_string((int)(pe.hPt + 0.5)) +
+            ",\"cw\":" + std::to_string(pe.cw) +
+            ",\"ch\":" + std::to_string(pe.ch) + "}";
+    }
+    FPDF_CloseDocument(doc);
+    if (!haveGeom) return false;
+    if (!haveCanvas) { outProj.canvasW = fbCw; outProj.canvasH = fbCh; }
+    // (#2944图像层) 混合尺寸页: 图像摆放(当前+基线)由该页画布 px 换算到工程画布 px
+    // (写回再按 pdf_pages cw/ch 换回页 px → pt 矩阵, 往返一致)
+    if (outProj.canvasW > 0 && outProj.canvasH > 0) {
+        for (auto& l : outProj.layers) {
+            if (!l.image || l.page < 0 || l.page >= pageCount) continue;
+            int cw = pageCanvas[l.page].first, ch = pageCanvas[l.page].second;
+            if (cw <= 0 || ch <= 0) continue;
+            const double rx = (double)outProj.canvasW / cw;
+            const double ry = (double)outProj.canvasH / ch;
+            if (rx == 1.0 && ry == 1.0) continue;
+            l.offX = std::floor(l.offX * rx); l.offY = std::floor(l.offY * ry);
+            l.scaleX *= rx; l.scaleY *= ry;
+            l.imgBaseOffX = std::floor(l.imgBaseOffX * rx);
+            l.imgBaseOffY = std::floor(l.imgBaseOffY * ry);
+            l.imgBaseScaleX *= rx; l.imgBaseScaleY *= ry;
+        }
+    }
+    // 无层兜底: 空背景层(合法工程, 画布=entryPage)
+    if (outProj.layers.empty()) {
+        pdffcc::FccLayer bg;
+        bg.name = "P" + std::to_string(entryPage + 1) + " PDF 背景";
+        bg.type = "normal";
+        bg.page = entryPage;
+        bg.rgba.assign((size_t)outProj.canvasW * outProj.canvasH * 4, 255);
+        outProj.layers.push_back(std::move(bg));
+    }
+    // (#2944) 页签名基线: 按页分组(层序底→顶)在摆放换算/兜底之后统一计算,
+    // 与写回侧 fccPageSigFromLayers(指针分组)逐位同口径 → 未编辑页整页跳过
+    for (int p = 0; p < pageCount; p++) {
+        std::vector<const pdffcc::FccLayer*> gl;
+        for (const auto& l : outProj.layers)
+            if (l.page == p) gl.push_back(&l);
+        if (gl.empty()) continue;
+        pageSigs += (pageSigs.empty() ? "" : ",") + std::to_string(p) + ":" +
+                    pdffcc::sigToHex(pdffcc::fccPageSigFromLayers(gl));
+    }
+    outProj.metadataJson = buildMetadata(pdfPath, entryPage, opt.dpi, entryWPt, entryHPt,
+        ",\"pdf_all_pages\":1,\"pdf_pages\":[" + pagesJson + "]" +
+        ",\"pdf_page_sigs\":\"" + pageSigs + "\"" +
+        ",\"pdf_obj_sigs\":\"" + objSigs + "\"" +
+        ",\"pdf_img_sigs\":\"" + imgSigs + "\"" +
+        ",\"pdf_text_sigs\":\"" + textSigs + "\"");
+    if (outStats) *outStats = total;
+    return true;
 }
 
 } // namespace pdfvec

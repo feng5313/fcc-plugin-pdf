@@ -50,66 +50,83 @@ int main() {
 
     // 画布: 400x300pt @96dpi → 533x400px
     CHECK(proj.canvasW == 533 && proj.canvasH == 400, "canvas 533x400");
-    CHECK(proj.layers.size() == 3, "3 layers (bg+fill+stroke)");
-    CHECK(proj.layers[0].type == "normal" && proj.layers[0].name == "PDF 背景", "bg layer");
-    CHECK(proj.layers[0].rgba.size() == (size_t)533 * 400 * 4, "bg rgba size");
-    CHECK(proj.layers[1].name == "矢量填充" && proj.layers[1].vectorMode, "fill layer");
-    CHECK(proj.layers[2].name == "矢量描边" && proj.layers[2].vectorMode, "stroke layer");
+    // (#2944 z序/#2947 文本层) 3 层: [底层矢量][PDF背景][文本] — fixture 文本在
+    // 顶层(内容流末尾), 其前全部矢量=under 槽; over 槽空 → bg 后插文本层
+    CHECK(proj.layers.size() == 3, "under-vector + transparent bg + text (#2947)");
+    CHECK(proj.layers[0].type == "curve" && proj.layers[0].name == "P1 底层矢量",
+          "under vector layer");
+    CHECK(proj.layers[0].vectorMode, "under layer vector mode");
+    const FccLayer* bgL = nullptr; const FccLayer* txL = nullptr;
+    for (const auto& l : proj.layers) {
+        if (l.type == "normal" && !l.image) bgL = &l;
+        else if (l.type == "text") txL = &l;
+    }
+    CHECK(bgL && bgL->name == "P1 PDF 背景", "transparent bg layer");
+    CHECK(bgL && bgL->rgba.size() == (size_t)533 * 400 * 4, "bg rgba size");
+    CHECK(txL && !txL->textboxes.empty() && txL->page == 0, "text layer present (#2947)");
+    // (#2944) 页归宿标注 + 命名含页 id 前缀
+    CHECK(proj.layers[0].page == 0 && proj.layers[1].page == 0, "layers carry page=0");
 
     // 计数(弹性: PDFium 对象划分可能合并相邻同状态路径)
     CHECK(stats.pathsExtracted >= 7, "paths extracted >= 7");
     CHECK(stats.pathsRemoved >= 7, "paths removed >= 7");
     CHECK(stats.formObjects >= 1, "form recursed");
-    CHECK(stats.ignoredObjects >= 1, "text ignored (in background)");
-    const auto& fills = proj.layers[1].curves;
-    const auto& strokes = proj.layers[2].curves;
-    CHECK(fills.size() >= 4, "fill curves >= 4");
-    CHECK(strokes.size() >= 5, "stroke curves >= 5");
+    // (#2947文本层) TEXT 对象不再计入 ignored, 独立成文本层
+    size_t textLayers = 0;
+    for (const auto& l : proj.layers)
+        if (l.type == "text" && !l.textboxes.empty()) textLayers++;
+    CHECK(textLayers >= 1, "text extracted to own layers (#2947)");
+    // (#2944 z序) 填充+描边曲线合入同一 under 层(按对象 z 序交错)
+    const auto& curves = proj.layers[0].curves;
+    size_t fillN = 0, strokeN = 0;
+    for (const auto& c : curves) (c.fill ? fillN : strokeN)++;
+    CHECK(fillN >= 4, "fill curves >= 4");
+    CHECK(strokeN >= 5, "stroke curves >= 5");
     CHECK(stats.rects >= 4, "rects detected >= 4");
+    printf("  [info] under 曲线: fill=%zu stroke=%zu (共%zu)\n", fillN, strokeN, curves.size());
 
-    // ---- 坐标抽样(归一化, y 翻转) ----
+    // ---- 坐标抽样(归一化, y 翻转; 填充+描边合并在 under 层) ----
     // 红填充矩形 (50,50)-(130,110) → (0.125, 0.8333)-(0.325, 0.6333)
-    CHECK(hasAnchor(fills, 0.125, 1.0 - 50.0 / 300.0), "red rect anchor p0");
-    CHECK(hasAnchor(fills, 0.325, 1.0 - 110.0 / 300.0), "red rect anchor p2");
+    CHECK(hasAnchor(curves, 0.125, 1.0 - 50.0 / 300.0), "red rect anchor p0");
+    CHECK(hasAnchor(curves, 0.325, 1.0 - 110.0 / 300.0), "red rect anchor p2");
     // cm 平移矩形 (300+20, 200+10) → (0.8, 0.3)
-    CHECK(hasAnchor(fills, 320.0 / 400.0, 1.0 - 210.0 / 300.0), "cm-shifted rect anchor");
+    CHECK(hasAnchor(curves, 320.0 / 400.0, 1.0 - 210.0 / 300.0), "cm-shifted rect anchor");
     // 蓝描边矩形 (200,50)
-    CHECK(hasAnchor(strokes, 0.5, 1.0 - 50.0 / 300.0), "blue rect anchor");
+    CHECK(hasAnchor(curves, 0.5, 1.0 - 50.0 / 300.0), "blue rect anchor");
     // 折线 (200,150)→(250,200)→(300,150)
-    CHECK(hasAnchor(strokes, 200.0 / 400.0, 1.0 - 150.0 / 300.0), "polyline p0");
-    CHECK(hasAnchor(strokes, 0.625, 1.0 - 200.0 / 300.0), "polyline p1");
+    CHECK(hasAnchor(curves, 200.0 / 400.0, 1.0 - 150.0 / 300.0), "polyline p0");
+    CHECK(hasAnchor(curves, 0.625, 1.0 - 200.0 / 300.0), "polyline p1");
     // 贝塞尔 (50,250)→(200,250): 采样点存在
-    CHECK(hasAnchor(strokes, 0.125, 1.0 - 250.0 / 300.0), "bezier start");
-    CHECK(hasAnchor(strokes, 0.5, 1.0 - 250.0 / 300.0), "bezier end");
+    CHECK(hasAnchor(curves, 0.125, 1.0 - 250.0 / 300.0), "bezier start");
+    CHECK(hasAnchor(curves, 0.5, 1.0 - 250.0 / 300.0), "bezier end");
     // FORM 内线 (5,5)→(35,35) 矩阵 [2 0 0 2 50 220] → (60,230),(120,290)
-    CHECK(hasAnchor(strokes, 60.0 / 400.0, 1.0 - 230.0 / 300.0), "form line p0");
-    CHECK(hasAnchor(strokes, 120.0 / 400.0, 1.0 - 290.0 / 300.0), "form line p1");
+    CHECK(hasAnchor(curves, 60.0 / 400.0, 1.0 - 230.0 / 300.0), "form line p0");
+    CHECK(hasAnchor(curves, 120.0 / 400.0, 1.0 - 290.0 / 300.0), "form line p1");
 
     // ---- 样式抽样 ----
     bool foundBlueStroke = false, foundRedFill = false;
-    for (const auto& c : strokes) {
+    for (const auto& c : curves) {
         if (c.fill == 0 && c.line[2] == 255 && c.line[1] == 0 && c.line[0] == 0 && c.size > 2.4f && c.size < 2.9f)
             foundBlueStroke = true;   // 2pt → 2*96/72 = 2.67px
-    }
-    for (const auto& c : fills) {
         if (c.fill == 1 && c.c1[0] == 255 && c.c1[1] == 0 && c.c1[2] == 0)
             foundRedFill = true;
     }
     CHECK(foundBlueStroke, "blue stroke style (width 2pt)");
     CHECK(foundRedFill, "red fill style");
 
-    // ---- 背景剥离验证: 背景应只有文本+白底(无矢量色块) ----
-    // 检查背景中蓝色像素(RGB 0,0,255)应不存在(蓝矩形已剥离)
+    // ---- 背景剥离验证: 透明底 bg = 剩余内容(文本已成独立层, 矢量已剥) ----
+    // (#2947) bg 不再含文字像素; 蓝矩形像素(RGB 0,0,255 且非透明)应不存在
     {
-        const auto& bg = proj.layers[0].rgba;
-        int bluePx = 0, nonWhite = 0;
-        for (size_t i = 0; i < bg.size(); i += 4) {
-            if (bg[i] == 0 && bg[i+1] == 0 && bg[i+2] == 255) bluePx++;
-            if (bg[i] < 250 || bg[i+1] < 250 || bg[i+2] < 250) nonWhite++;
+        std::vector<uint8_t> bgpx = bgL ? bgL->rgba : std::vector<uint8_t>();
+        int bluePx = 0, textPx = 0;
+        for (size_t i = 0; i < bgpx.size(); i += 4) {
+            if (bgpx[i + 3] > 0 && bgpx[i] == 0 && bgpx[i+1] == 0 && bgpx[i+2] == 255) bluePx++;
+            if (bgpx[i + 3] > 0) textPx++;
         }
         CHECK(bluePx == 0, "background has no blue rect (stripped)");
-        CHECK(nonWhite > 10, "background has text pixels");
-        printf("  [info] bg nonWhite px = %d\n", nonWhite);
+        CHECK(textLayers >= 1 && textPx == 0,
+              "background has no text pixels (text lives in own layers #2947)");
+        printf("  [info] bg px=%d textLayers=%zu\n", textPx, textLayers);
     }
 
     // ---- 落盘+重读闭环 ----
@@ -121,17 +138,59 @@ int main() {
     FccProjectIn in;
     CHECK(loadFccProjectCurves(fccPath, in), "reload project");
     CHECK(in.canvasW == 533 && in.canvasH == 400, "reload canvas");
-    CHECK(in.layers.size() == 3, "reload 3 layers");
-    if (in.layers.size() == 3) {
-        CHECK(in.layers[1].curves.size() == fills.size(), "reload fill curves count");
-        CHECK(in.layers[2].curves.size() == strokes.size(), "reload stroke curves count");
-        CHECK(hasAnchor(in.layers[2].curves, 60.0 / 400.0, 1.0 - 230.0 / 300.0), "reload form line anchor");
-        CHECK(in.layers[1].vectorMode && in.layers[2].vectorMode, "reload vector mode");
+    CHECK(in.layers.size() == 3, "reload 3 layers (under/bg/text #2947)");
+    const FccLayerIn* rcurve = nullptr; const FccLayerIn* rtext = nullptr;
+    for (const auto& l : in.layers) {
+        if (l.type == "curve") rcurve = &l;
+        else if (l.type == "text") rtext = &l;
     }
-    // metadata
-    CHECK(proj.metadataJson.find("pdf_edit_source") != std::string::npos, "metadata pdf_edit_source");
+    if (rcurve) {
+        CHECK(rcurve->curves.size() == curves.size(), "reload under curves count");
+        CHECK(hasAnchor(rcurve->curves, 60.0 / 400.0, 1.0 - 230.0 / 300.0), "reload form line anchor");
+        CHECK(rcurve->vectorMode, "reload vector mode");
+    }
+    CHECK(rtext && !rtext->textboxes.empty(), "reload text layer content (#2947)");
+    // metadata(键名 fcc_edit_source — 宿主写回钩子识别键)
+    CHECK(proj.metadataJson.find("fcc_edit_source") != std::string::npos, "metadata fcc_edit_source");
     CHECK(proj.metadataJson.find("\"pdf_page\":0") != std::string::npos, "metadata page");
-    CHECK(in.metadataJson.find("pdf_edit_source") != std::string::npos, "reload metadata");
+    CHECK(in.metadataJson.find("fcc_edit_source") != std::string::npos, "reload metadata");
+    // (#2944 写回基线) 页签名 + captured 对象 hash 元数据键
+    CHECK(proj.metadataJson.find("\"pdf_page_sigs\"") != std::string::npos, "metadata page sigs");
+    CHECK(proj.metadataJson.find("\"pdf_obj_sigs\"") != std::string::npos, "metadata obj sigs");
+    CHECK(in.metadataJson.find("\"pdf_page_sigs\"") != std::string::npos, "reload page sigs");
+
+    // ---- (#2944) extractPdfAllPages: 全页合并进单一工程 ----
+    {
+            std::error_code ec;
+            auto mp = (std::filesystem::temp_directory_path() / "fcc_vec_extract" / "multi.pdf").string();
+            std::filesystem::remove(mp, ec);          // 上轮残留(copy_file 目标存在会失败)
+            std::filesystem::copy_file("test_multipage.pdf", mp, ec);
+        if (ec) printf("[SKIP] test_multipage.pdf 缺失\n");
+        else {
+            FccProject ap; ExtractStats ast;
+            CHECK(extractPdfAllPages(mp, 0, ap, opt, &ast), "all-pages extract ok");
+            CHECK(ast.pagesExtracted >= 2, "all-pages: >=2 pages extracted");
+            CHECK(ap.metadataJson.find("\"pdf_all_pages\":1") != std::string::npos,
+                  "all-pages meta flag");
+            CHECK(ap.metadataJson.find("\"pdf_page_sigs\"") != std::string::npos,
+                  "all-pages page sigs");
+            CHECK(ap.metadataJson.find("\"pdf_obj_sigs\"") != std::string::npos,
+                  "all-pages obj sigs");
+            int bg = 0, bad = 0, pgMax = -1;
+            for (const auto& l : ap.layers) {
+                if (l.type == "normal") bg++;
+                if (l.page < 0) bad++;
+                pgMax = std::max(pgMax, l.page);
+                std::string pfx = "P" + std::to_string(l.page + 1) + " ";
+                if (l.name.compare(0, pfx.size(), pfx) != 0) bad++;
+            }
+            CHECK(bad == 0, "all-pages: every layer page-tagged + P{n} prefix");
+            CHECK(bg == 1, "all-pages: background bitmap only for entry page");
+            CHECK(pgMax >= 1, "all-pages: layers from >1 page present");
+            printf("  [info] all-pages layers=%zu pages=%d maxPage=%d fill=%d stroke=%d\n",
+                   ap.layers.size(), ast.pagesExtracted, pgMax, ast.curvesFill, ast.curvesStroke);
+        }
+    }
 
     // ---- 空页/坏文件容错 ----
     FccProject bad;

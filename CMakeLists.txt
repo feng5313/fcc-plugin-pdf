@@ -30,7 +30,10 @@ add_library(fcc_pdf_plugin SHARED
     src/pdf_fcc_format.cpp
     src/pdf_vector_extract.cpp
     src/pdf_writeback.cpp
-    src/pdf_edit_bridge.cpp)
+    src/pdf_edit_bridge.cpp
+    src/pdf_text_format.cpp
+    src/pdf_text_extract.cpp
+    src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_plugin PRIVATE api "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_plugin PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 
@@ -91,7 +94,8 @@ endif()
 
 # ---- PDF→fcc 矢量转换测试(链 PDFium) ----
 add_executable(fcc_pdf_extract_test test/test_pdf_vector_extract.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp)
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp
+    src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_extract_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_extract_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 if(MSVC)
@@ -106,7 +110,8 @@ endif()
 
 # ---- fcc→PDF 写回测试(链 PDFium) ----
 add_executable(fcc_pdf_writeback_test test/test_pdf_writeback.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp)
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp
+    src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_writeback_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_writeback_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 if(MSVC)
@@ -122,7 +127,8 @@ endif()
 # ---- v47 编辑桥集成测试(链 PDFium) ----
 add_executable(fcc_pdf_bridge_test test/test_pdf_edit_bridge.cpp
     src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp
-    src/pdf_edit_bridge.cpp)
+    src/pdf_edit_bridge.cpp
+    src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_bridge_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_bridge_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 if(MSVC)
@@ -133,4 +139,36 @@ if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
     add_custom_command(TARGET fcc_pdf_bridge_test POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PDFIUM_DIR}/bin/pdfium.dll" "$<TARGET_FILE_DIR:fcc_pdf_bridge_test>")
+endif()
+
+# ---- (#2944图像层) 页内图像对象独立像素层测试(链 PDFium) ----
+add_executable(fcc_pdf_image_test test/test_pdf_image_extract.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp
+    src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
+target_include_directories(fcc_pdf_image_test PRIVATE src "${PDFIUM_DIR}/include")
+target_link_libraries(fcc_pdf_image_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
+if(MSVC)
+    target_compile_options(fcc_pdf_image_test PRIVATE /utf-8 /W1)
+    set_target_properties(fcc_pdf_image_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
+    add_custom_command(TARGET fcc_pdf_image_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFIUM_DIR}/bin/pdfium.dll" "$<TARGET_FILE_DIR:fcc_pdf_image_test>")
+endif()
+
+# ---- (#2944) pdfium RemoveObject→reinsert z 序重排能力测试(链 PDFium) ----
+add_executable(fcc_pdf_zorder_test test/test_pdf_zorder.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp
+    src/pdf_text_format.cpp src/pdf_text_extract.cpp)
+target_include_directories(fcc_pdf_zorder_test PRIVATE src "${PDFIUM_DIR}/include")
+target_link_libraries(fcc_pdf_zorder_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
+if(MSVC)
+    target_compile_options(fcc_pdf_zorder_test PRIVATE /utf-8 /W1)
+    set_target_properties(fcc_pdf_zorder_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
+    add_custom_command(TARGET fcc_pdf_zorder_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFIUM_DIR}/bin/pdfium.dll" "$<TARGET_FILE_DIR:fcc_pdf_zorder_test>")
 endif()

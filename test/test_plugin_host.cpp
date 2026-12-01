@@ -56,6 +56,8 @@ static bool stub_set_display_override(const uint8_t* rgba, int w, int h) {
     return true;
 }
 static void stub_clear_display_override() { ++s_clearCount; }
+// (#2933 导航事件) init 会注册: 提供空桩(测试不驱动导航路径)
+static void stub_input_register(bool (*)(int, int, int, int, int, void*), void*) {}
 
 static FccHostApi makeStubHost() {
     FccHostApi h = {};
@@ -70,6 +72,7 @@ static FccHostApi makeStubHost() {
     h.get_current_file_path = stub_get_current_file_path;
     h.set_display_override = stub_set_display_override;
     h.clear_display_override = stub_clear_display_override;
+    h.input_register = stub_input_register;   // init 注册导航回调(空桩)
     return h;
 }
 
@@ -103,6 +106,7 @@ static bool rowHasDark(const uint8_t* rgba, int w, int y, int x0, int x1) {
 
 // ---------- main ----------
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);   // 崩溃时输出不丢失(定位用)
     const char* pdfPath = argc > 1 ? argv[1] : "test_multipage.pdf";
     const char* dllPath = argc > 2
         ? argv[2]
@@ -269,6 +273,13 @@ int main(int argc, char** argv) {
     }
 
     // ---- 翻页管线: update(文件感知) → keybind(翻页渲染) → override 推送 ----
+    // (#2941 翻页渲染异步化: 任务投递后台线程) → 每步后轮询 update 收割推送
+    auto pump = [&](int ms) {
+        for (int t = 0; t < ms; t += 5) {
+            api->update(0.016f);
+            Sleep(5);
+        }
+    };
     if (!s_keybindCb) {
         printf("FAIL: keybind 未注册回调\n");
         ++failed;
@@ -283,6 +294,7 @@ int main(int argc, char** argv) {
             // PageDown x2 → 第3页 (0-based 2); 中心应为数字3笔画
             s_keybindCb("pdf_next_page", s_keybindUserdata);
             s_keybindCb("pdf_next_page", s_keybindUserdata);
+            pump(2000);   // 异步渲染线程收割
             if (!s_overridePix) {
                 printf("FAIL: 翻页未推送 override 像素\n");
                 ++failed;
@@ -295,6 +307,7 @@ int main(int argc, char** argv) {
                 if (c > 200) { printf("FAIL: 第3页中心无笔画\n"); ++failed; }
                 // PageUp → 第2页
                 s_keybindCb("pdf_prev_page", s_keybindUserdata);
+                pump(2000);
                 double c2 = regionMean(s_overridePix, s_overrideW, s_overrideH,
                                        s_overrideW / 2 - 100, s_overrideH / 2 - 100,
                                        s_overrideW / 2 + 100, s_overrideH / 2 + 100);
@@ -316,6 +329,7 @@ int main(int argc, char** argv) {
             int clearBefore2 = s_clearCount;
             s_curFilePath = "D:\\other\\photo.jpg";
             api->update(1.0);
+            pump(2000);
             if (s_clearCount == clearBefore2) {
                 printf("FAIL: 切换文件未清除 override\n");
                 ++failed;
