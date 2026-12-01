@@ -21,6 +21,7 @@
 #include "pdf_edit_bridge.h"
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
+#include "pdf_version.h"
 
 // windows.h 瘦身: 不引入 winsock (其 #define s_fccHost 等访问宏会污染标识符)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -588,8 +589,8 @@ bool pluginInit(const FccHostApi* host) {
     host->add_translation("ja_JP", "PDF 下一页", "PDF: 次のページ");
     host->add_translation("ja_JP", "PDF 上一页", "PDF: 前のページ");
 
-    host->log("[pdf] fcc_pdf_plugin init OK (PDFium %s, decode DPI %.0f)",
-              kPdfiumVer, kDecodeDpi);
+    host->log("[pdf] fcc_pdf_plugin v%s init OK (PDFium %s, decode DPI %.0f)",
+              PDF_PLUGIN_VERSION_STR, kPdfiumVer, kDecodeDpi);
     return true;
 }
 
@@ -615,7 +616,8 @@ void pluginShutdown() {
             s_pdfiumInited = false;
         }
     }
-    if (s_fccHost) s_fccHost->log("[pdf] fcc_pdf_plugin shutdown");
+    if (s_fccHost) s_fccHost->log("[pdf] fcc_pdf_plugin v%s shutdown",
+                                  PDF_PLUGIN_VERSION_STR);
     s_fccHost = nullptr;
 }
 
@@ -623,7 +625,7 @@ const FccPluginApi kPluginApi = {
     FCC_PLUGIN_API_VERSION,  // version
     FCC_CAT_FILE_FORMAT,     // category
     "fcc_pdf_plugin",        // name
-    "PDF 文档查看 (PDFium 渲染, 多页文档, 切换图片优先翻页)",  // description
+    g_pdf_plugin_description,  // description (CMake 生成, 尾部带 v版本号)
     pluginInit,              // init
     pluginShutdown,          // shutdown
     pluginUpdate,            // update

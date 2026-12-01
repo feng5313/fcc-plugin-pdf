@@ -12,6 +12,102 @@ project(fcc_pdf_plugin LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# ============================================================================
+# 版本号自动递增 (参考主工程 fcc CMakeLists.txt 版本机制)
+# 格式: major.minor.build (如 0.2.001, build 段固定 3 位零填充)
+# 规则: 每次构建(configure) build+1, build 达 999 时归 1 并 minor+1
+# 版本文件 build/plugin_build_version.txt (学 fcc #2579 教训不用裸 "VERSION"
+#   名, 避免与 <version> 头冲突; 该文件不进 git, 丢失时重新 seed):
+#   - 不存在时从 git tag 取最新 d.d.ddd 版本号 seed;
+#   - 无 tag 用默认 0.2.000 → 首次构建 = 0.2.001
+# NOTE: message() 文案保持纯 ASCII (fcc #2366: MSBuild ZERO_CHECK 管道按
+#   GBK 解码 UTF-8 中文会乱码, ASCII 在任何代码页下无损)
+# ============================================================================
+set(PDF_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/build/plugin_build_version.txt")
+if(NOT EXISTS "${PDF_VERSION_FILE}")
+    # 首次构建或 build 目录被清理: 用 git tag 最新 d.d.d 版本号初始化 seed
+    execute_process(
+        COMMAND git tag --sort=-v:refname
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _git_tags
+        ERROR_QUIET
+    )
+    string(REPLACE "\n" ";" _tag_list "${_git_tags}")
+    foreach(_tag IN LISTS _tag_list)
+        string(STRIP "${_tag}" _tag)
+        if(_tag MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+            file(WRITE "${PDF_VERSION_FILE}" "${_tag}\n")
+            message(STATUS "Version: seeded build/plugin_build_version.txt from git tag ${_tag}")
+            break()
+        endif()
+    endforeach()
+endif()
+if(NOT EXISTS "${PDF_VERSION_FILE}")
+    file(WRITE "${PDF_VERSION_FILE}" "0.2.000\n")
+    message(STATUS "Version: seeded build/plugin_build_version.txt from default 0.2.000")
+endif()
+file(READ "${PDF_VERSION_FILE}" _ver_raw)
+string(STRIP "${_ver_raw}" _ver_raw)
+string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$" _ver_match "${_ver_raw}")
+if(_ver_match)
+    set(_ver_major "${CMAKE_MATCH_1}")
+    set(_ver_minor "${CMAKE_MATCH_2}")
+    set(_ver_build "${CMAKE_MATCH_3}")
+    # 去前导零: 文件中 build 段为 3 位零填充(如 "066"), 防 math() 八进制歧义
+    # (REGEX REPLACE 会覆写 CMAKE_MATCH_*, 须先转存再替换)
+    string(REGEX REPLACE "^0+([0-9])" "\\1" _ver_major "${_ver_major}")
+    string(REGEX REPLACE "^0+([0-9])" "\\1" _ver_minor "${_ver_minor}")
+    string(REGEX REPLACE "^0+([0-9])" "\\1" _ver_build "${_ver_build}")
+    math(EXPR _ver_new_build "${_ver_build} + 1")
+    if(_ver_new_build GREATER 999)
+        set(_ver_new_build 1)
+        math(EXPR _ver_minor "${_ver_minor} + 1")
+    endif()
+    # build 段固定 3 位零填充(001..999): 版本串/文件名字典序 = 数值序
+    if(_ver_new_build LESS 10)
+        set(_ver_build_3 "00${_ver_new_build}")
+    elseif(_ver_new_build LESS 100)
+        set(_ver_build_3 "0${_ver_new_build}")
+    else()
+        set(_ver_build_3 "${_ver_new_build}")
+    endif()
+    set(PDF_PLUGIN_VERSION "${_ver_major}.${_ver_minor}.${_ver_build_3}")
+    file(WRITE "${PDF_VERSION_FILE}" "${PDF_PLUGIN_VERSION}\n")
+    message(STATUS "Version: ${_ver_major}.${_ver_minor}.${_ver_build} -> ${PDF_PLUGIN_VERSION}")
+else()
+    set(PDF_PLUGIN_VERSION "0.2.001")
+    message(WARNING "Cannot parse build/plugin_build_version.txt, using default ${PDF_PLUGIN_VERSION}")
+endif()
+
+# 版本注入源文件 (仅此文件受版本变化影响, 避免全量重编译)
+set(PDF_PLUGIN_DESCRIPTION
+    "PDF 文档查看 (PDFium 渲染, 多页文档, 切换图片优先翻页) v${PDF_PLUGIN_VERSION}")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/pdf_version_gen.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/pdf_version_gen.cpp"
+    @ONLY
+)
+
+# VS_VERSION_INFO FILEVERSION 格式 (major,minor,build,0) — DLL 文件属性版本
+# rc.exe 按 C 常量解析数值字段: 前导零会被当八进制("001"=1), 须去零
+string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$" _rcv "${PDF_PLUGIN_VERSION}")
+if(_rcv)
+    set(_rc_a "${CMAKE_MATCH_1}")
+    set(_rc_b "${CMAKE_MATCH_2}")
+    set(_rc_c "${CMAKE_MATCH_3}")
+    string(REGEX REPLACE "^0+([0-9])" "\\1" _rc_major "${_rc_a}")
+    string(REGEX REPLACE "^0+([0-9])" "\\1" _rc_minor "${_rc_b}")
+    string(REGEX REPLACE "^0+([0-9])" "\\1" _rc_build "${_rc_c}")
+    set(PDF_VERSION_RC "${_rc_major},${_rc_minor},${_rc_build},0")
+else()
+    set(PDF_VERSION_RC "0,2,1,0")
+endif()
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/res/plugin_version.rc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/plugin_version.rc"
+    @ONLY
+)
+
 # 插件产物输出目录 (可 -DPLUGIN_OUT_DIR=... 覆盖)
 # 默认=本仓库 build/plugins/: 测试时在 fcc 设置-扩展页 [添加本地扩展] 指向该目录
 if(NOT PLUGIN_OUT_DIR)
@@ -34,7 +130,11 @@ add_library(fcc_pdf_plugin SHARED
     src/pdf_text_format.cpp
     src/pdf_text_extract.cpp
     src/pdf_text_writeback.cpp)
-target_include_directories(fcc_pdf_plugin PRIVATE api "${PDFIUM_DIR}/include")
+# CMake 生成的版本源文件与 DLL 版本资源 (见上方版本号自动递增段)
+target_sources(fcc_pdf_plugin PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/pdf_version_gen.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}/plugin_version.rc")
+target_include_directories(fcc_pdf_plugin PRIVATE api src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_plugin PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
 
 if(MSVC)

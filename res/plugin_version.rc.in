@@ -1,0 +1,32 @@
+#include <windows.h>
+
+#pragma code_page(65001)
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     @PDF_VERSION_RC@
+PRODUCTVERSION  @PDF_VERSION_RC@
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DLL
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // English (United States) — code page 1252
+        BLOCK "040904E4"
+        BEGIN
+            VALUE "CompanyName",      "Feng\0"
+            VALUE "FileDescription",  "fcc PDF format plugin (PDFium)\0"
+            VALUE "FileVersion",      "@PDF_PLUGIN_VERSION@\0"
+            VALUE "InternalName",     "fcc_pdf_plugin\0"
+            VALUE "OriginalFilename", "fcc_pdf_plugin.dll\0"
+            VALUE "ProductName",      "fcc_pdf_plugin\0"
+            VALUE "ProductVersion",   "@PDF_PLUGIN_VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END

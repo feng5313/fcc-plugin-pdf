@@ -3,6 +3,8 @@ rem ============================================================
 rem fcc_pdf_plugin build script
 rem Usage: build.bat    (no arguments)
 rem Output: build\plugins\fcc_pdf_plugin.dll + pdfium.dll + LICENSE-pdfium.txt
+rem Version: auto-incremented every build (build\plugin_build_version.txt,
+rem   major.minor.build, build 3-digit zero-padded; see CMakeLists.txt)
 rem Test in fcc: Settings - Extensions tab - [Add Local Extension]
 rem   button - select this repo's build\plugins directory, restart fcc
 rem ============================================================
