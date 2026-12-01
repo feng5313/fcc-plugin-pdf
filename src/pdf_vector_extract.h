@@ -58,4 +58,38 @@ bool extractPdfAllPages(const std::string& pdfPath, int entryPage,
                         pdffcc::FccProject& outProj,
                         const ExtractOptions& opt, ExtractStats* outStats);
 
+// (#2960 懒加载) 逐页几何摘要: 只载入页取 pt 尺寸(不遍历对象, 72 页毫秒级)。
+// cw/ch = 按 dpi 的画布 px(与提取同一取整/上限口径)。总页数=out.size()。
+struct PageGeom { int page = 0; double wPt = 0, hPt = 0; int cw = 0, ch = 0; };
+bool pdfPageGeometries(const std::string& pdfPath, double dpi, int maxPixels,
+                       std::vector<PageGeom>& out);
+
+// (#2960) 单页写回基线(增量提取附带; 与 extractPdfAllPages 逐页同口径):
+// obj/img 恒为该页列表(可空串), text 无 run 时空串。hex, ';' 分隔。
+struct PageBaselines {
+    uint64_t pageSig = 0;
+    std::string objSigs, imgSigs, textSigs;
+};
+
+// (#2960 懒加载) 编辑工程初始化: **仅**提取 entryPage 图层对象(矢量/图像/文本)
+// + entryPage 背景位图; 其余页不产图层。总页数/逐页几何仍写 metadata pdf_pages
+// (供宿主列页行与写回定位); 基线键只含 entryPage。画布=entryPage 画布。
+bool extractPdfLazy(const std::string& pdfPath, int entryPage,
+                    pdffcc::FccProject& outProj,
+                    const ExtractOptions& opt, ExtractStats* outStats);
+
+// (#2960 懒加载) 增量提取指定页**全部图层对象**(不含背景位图; 背景由 #bgN 请求):
+// 画布基准 = canvasW/canvasH(工程画布; <=0 → 该页自身画布), 图像摆放按该基准换算
+// (与全页提取同口径 → 页签名与写回侧重算逐位一致)。层名带 "P{n+1} "前缀。
+// outBase = 该页写回基线(由 bridge 并入主工程 sidecar)。
+// 该页无可提取对象 → 仍 true, layers 为空(合法空片段; 背景由 #bgN 出图)。
+bool extractPdfPageFragment(const std::string& pdfPath, int page,
+                            int canvasW, int canvasH,
+                            pdffcc::FccProject& outProj, PageBaselines& outBase,
+                            const ExtractOptions& opt, ExtractStats* outStats);
+
+// (#2960 懒加载) 单页缩略图: 等比渲染使长边<=maxDim(白底衬, 与看图渲染同源)。
+bool renderPageThumbnail(const std::string& pdfPath, int pageIndex, int maxDim,
+                         std::vector<uint8_t>& outRgba, int& outW, int& outH);
+
 } // namespace pdfvec

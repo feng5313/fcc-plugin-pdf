@@ -1,7 +1,14 @@
-// pdf_edit_bridge.cpp — v47 编辑桥实现
-// makeEditProject: (#2944) 全页提取(extractPdfAllPages: 所有页面数据进同一工程, 每图层
-//   标注 page 归宿 + "P{n+1} "页 id 名称前缀)→工程落盘(源同目录 .fcc_cache/<stem>.fcc,
-//   不可写回退 %TEMP%)→静态缓冲返回
+// pdf_edit_bridge.cpp — v47 编辑桥实现(#2960 懒加载)
+// makeEditProject 后缀协议(sourcePath = "物理路径" + 可选 "#token"):
+//   无后缀 / "#pN"      → extractPdfLazy: **仅**入口页图层对象 + 入口页背景落盘
+//                          工程(.fcc_cache/<stem>.fcc); metadata 仍含全页几何
+//                          pdf_pages(供宿主列页行/写回定位)。已存在含多页图层的
+//                          工程(旧全量或增量合并过) → 不重提取, 直返既有路径。
+//   "#pgN"              → extractPdfPageFragment: 该页全部图层对象(不含背景) →
+//                          片段 .fcc_cache/<stem>_pgN.fcc(canvas=主工程画布,
+//                          bottom-up); 该页写回基线并入主工程 sidecar; 幂等缓存。
+//   "#thN[:maxDim]"     → 单页缩略图 PNG(.fcc_cache/<stem>_pN_th<maxDim>.png)。
+//   "#bg<N>"/"#bgnt<N>"/"#bgrm<N>:<csv>" → 惰性背景 PNG(#2952 语义不变)。
 // saveBackToSource: writebackFccToPdf(工程 metadata 定源/模式; 按图层 page 分发回各页)
 #include "pdf_edit_bridge.h"
 #include "pdf_vector_extract.h"
@@ -9,6 +16,7 @@
 #include "pdf_writeback.h"
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -34,161 +42,335 @@ int currentPage() {
 // 静态结果缓冲(宿主立即拷贝; 锁保护串行调用)
 static char s_projectBuf[1024];
 
+// (#15007) 编辑画布 DPI 与看图渲染 kDecodeDpi(150) 统一: 画布像素=看图位图分辨率
+static constexpr double kEditDpi = 150.0;
+static constexpr int kThumbDefaultMaxDim = 256;
+
+// 结果路径写入静态缓冲(超长 = 失败)
+static const char* setBuf(const std::string& p) {
+    if (p.size() >= sizeof s_projectBuf) return nullptr;
+    strncpy(s_projectBuf, p.c_str(), sizeof s_projectBuf - 1);
+    s_projectBuf[sizeof s_projectBuf - 1] = '\0';
+    return s_projectBuf;
+}
+
+// 写文件(UTF-8 路径转宽; 失败=false)
+static bool writeFileLocal(const std::filesystem::path& p, const std::string& data) {
+#ifdef _WIN32
+    std::wstring wp = p.wstring();
+    FILE* f = _wfopen(wp.c_str(), L"wb");
+#else
+    FILE* f = fopen(p.string().c_str(), "wb");
+#endif
+    if (!f) return false;
+    size_t wn = fwrite(data.data(), 1, data.size(), f);
+    fclose(f);
+    return wn == data.size();
+}
+
+// 缓存目录: <源目录>/.fcc_cache(不可写 → %TEMP% 回退; ok=false 表示两者皆不可用)
+static std::filesystem::path cacheDirFor(const std::filesystem::path& src, bool* okOut) {
+    std::error_code ec;
+    auto dir = src.parent_path();
+    auto cache = dir / ".fcc_cache";
+    bool ok = std::filesystem::exists(dir, ec);
+    if (ok) {
+        std::filesystem::create_directories(cache, ec);
+        if (ec) ok = false;
+    }
+    if (ok) {   // 探测: 缓存目录可写(临时文件写删)
+        auto probe = cache / ".fcc_probe.tmp";
+        ok = writeFileLocal(probe, "x");
+        if (ok) std::filesystem::remove(probe, ec);
+    }
+    if (!ok) {
+        auto tmp = std::filesystem::temp_directory_path(ec);
+        if (ec) { if (okOut) *okOut = false; return {}; }
+        cache = tmp;
+    }
+    if (okOut) *okOut = true;
+    return cache;
+}
+
+// 主工程路径(.fcc_cache/<stem>.fcc; 缓存不可用 → %TEMP%/<stem>.fcc)
+static std::filesystem::path mainProjectPathFor(const std::filesystem::path& src) {
+    bool ok = false;
+    auto cache = cacheDirFor(src, &ok);
+    if (!ok) return {};
+    return cache / (src.stem().string() + ".fcc");
+}
+
+// 文件 mtime(取不到 → epoch, 使缓存判定偏向"过期重做")
+static std::filesystem::file_time_type mtimeOf(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto t = std::filesystem::last_write_time(p, ec);
+    return ec ? std::filesystem::file_time_type{} : t;
+}
+
+// 已知后缀形态: bg* | pg<数字> | th<数字>[:<数字>] | p<数字> | <数字>
+static bool isSuffixToken(const std::string& t) {
+    if (t.empty()) return false;
+    if (t.rfind("bg", 0) == 0) return true;
+    if (t.rfind("pg", 0) == 0)
+        return t.size() > 2 && t.find_first_not_of("0123456789", 2) == std::string::npos;
+    if (t.rfind("th", 0) == 0) {
+        size_t colon = t.find(':', 2);
+        if (colon == std::string::npos)
+            return t.size() > 2 && t.find_first_not_of("0123456789", 2) == std::string::npos;
+        return t.find_first_not_of("0123456789", 2) == colon &&
+               colon + 1 < t.size() &&
+               t.find_first_not_of("0123456789", colon + 1) == std::string::npos;
+    }
+    size_t i = (t[0] == 'p') ? 1 : 0;
+    return i < t.size() && t.find_first_not_of("0123456789", i) == std::string::npos;
+}
+
+// JSON 路径串(反斜杠 → 正斜杠, 免转义)
+static std::string jsonPath(const std::string& p) {
+    std::string s = p;
+    for (auto& c : s) if (c == '\\') c = '/';
+    return s;
+}
+
+// (#2960) "#pgN": 增量提取该页图层对象 → 片段 .fcc(画布=主工程画布),
+// 并把该页写回基线并入主工程 sidecar(宿主保存时原样嵌入 metadata.json)。
+// 幂等: 片段存在且不早于 PDF mtime → 直返(不重复解析; sidecar 已含基线)。
+static const char* servePageFragment(const std::string& realPath, int page) {
+    if (realPath.empty() || page < 0) return nullptr;
+    std::filesystem::path src(realPath);
+    auto projMain = mainProjectPathFor(src);
+    if (projMain.empty()) return nullptr;
+
+    bool okDir = false;
+    auto cache = cacheDirFor(src, &okDir);
+    if (!okDir) return nullptr;
+    auto frag = cache / (src.stem().string() + "_pg" + std::to_string(page) + ".fcc");
+
+    // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中)
+    if (std::filesystem::exists(frag) && mtimeOf(frag) >= mtimeOf(src)) {
+        fprintf(stderr, "[pdf-bridge] #pg%d 命中缓存: %s\n", page, frag.string().c_str());
+        return setBuf(frag.string());
+    }
+
+    // 画布基准 = 主工程画布(宿主逐层铺到同一画布, 尺寸不一致会错位);
+    // 主工程未建 → 该页自身画布(#pgN 通常在进编辑后请求, 此路径为兜底)
+    int canvasW = 0, canvasH = 0;
+    {
+        pdffcc::FccProjectIn in;
+        if (pdffcc::loadFccProjectCurves(projMain.string(), in)) {
+            canvasW = in.canvasW;
+            canvasH = in.canvasH;
+        }
+    }
+
+    pdfvec::ExtractOptions opt;
+    opt.dpi = kEditDpi;
+    pdffcc::FccProject fragProj;
+    pdfvec::PageBaselines base;
+    pdfvec::ExtractStats st;
+    if (!pdfvec::extractPdfPageFragment(realPath, page, canvasW, canvasH,
+                                        fragProj, base, opt, &st)) {
+        fprintf(stderr, "[pdf-bridge] #pg%d 增量提取失败: %s\n", page, realPath.c_str());
+        return nullptr;
+    }
+
+    // 片段 metadata(诊断用; 基线串格式与全量提取逐页条目同口径)
+    const std::string ps = std::to_string(page);
+    fragProj.metadataJson = "{\"fcc_edit_source\":\"" + jsonPath(realPath) +
+        "\",\"pdf_page\":" + ps +
+        ",\"pdf_dpi\":" + std::to_string((int)(kEditDpi + 0.5)) +
+        ",\"pdf_fragment\":1" +
+        ",\"pdf_page_sigs\":\"" + ps + ":" + pdffcc::sigToHex(base.pageSig) + "\"" +
+        ",\"pdf_obj_sigs\":\"" + ps + ":" + base.objSigs + "\"" +
+        ",\"pdf_img_sigs\":\"" + ps + ":" + base.imgSigs + "\"" +
+        ",\"pdf_text_sigs\":\"" +
+            (base.textSigs.empty() ? "" : ps + ":" + base.textSigs) + "\"}";
+
+    if (!pdffcc::saveFccProject(frag.string(), fragProj)) {
+        fprintf(stderr, "[pdf-bridge] #pg%d 片段落盘失败: %s\n", page, frag.string().c_str());
+        return nullptr;
+    }
+
+    // 该页基线并入主工程 sidecar(写回未编辑判定/对象捕获依据; obj/img 恒有条目,
+    // text 无 run → 删除该页条目)
+    if (std::filesystem::exists(projMain)) {
+        const std::string psig = pdffcc::sigToHex(base.pageSig);
+        pdffcc::mergeSidecarPageEntry(projMain.string(), "pdf_page_sigs", page, &psig);
+        pdffcc::mergeSidecarPageEntry(projMain.string(), "pdf_obj_sigs", page, &base.objSigs);
+        pdffcc::mergeSidecarPageEntry(projMain.string(), "pdf_img_sigs", page, &base.imgSigs);
+        pdffcc::mergeSidecarPageEntry(projMain.string(), "pdf_text_sigs", page,
+                                      base.textSigs.empty() ? nullptr : &base.textSigs);
+    } else {
+        fprintf(stderr, "[pdf-bridge] #pg%d 主工程未建(基线未并入 sidecar): %s\n",
+                page, projMain.string().c_str());
+    }
+    fprintf(stderr, "[pdf-bridge] #pg%d 片段: %s layers=%d canvas=%dx%d "
+                    "(fill=%d stroke=%d img=%d text=%d)\n",
+            page, frag.string().c_str(), (int)fragProj.layers.size(),
+            fragProj.canvasW, fragProj.canvasH, st.curvesFill, st.curvesStroke,
+            st.imagesExtracted, (int)(base.textSigs.empty() ? 0 : 1));
+    return setBuf(frag.string());
+}
+
+// (#2960) "#thN[:maxDim]": 单页缩略图 PNG(等比长边<=maxDim, 默认 256)
+static const char* serveThumbnail(const std::string& realPath, int page, int maxDim) {
+    if (realPath.empty() || page < 0) return nullptr;
+    if (maxDim <= 0) maxDim = kThumbDefaultMaxDim;
+    std::filesystem::path src(realPath);
+    bool okDir = false;
+    auto cache = cacheDirFor(src, &okDir);
+    if (!okDir) return nullptr;
+    auto out = cache / (src.stem().string() + "_p" + std::to_string(page) +
+                        "_th" + std::to_string(maxDim) + ".png");
+    // 幂等缓存: 缩略图不早于 PDF mtime → 直返
+    if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src))
+        return setBuf(out.string());
+
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    if (!pdfvec::renderPageThumbnail(realPath, page, maxDim, rgba, w, h)) {
+        fprintf(stderr, "[pdf-bridge] #th%d 缩略图渲染失败: %s\n", page, realPath.c_str());
+        return nullptr;
+    }
+    std::string png = pdffcc::encodePngRgba(rgba, w, h);
+    if (png.empty() || !writeFileLocal(out, png)) return nullptr;
+    fprintf(stderr, "[pdf-bridge] #th%d 缩略图: %s (%dx%d)\n",
+            page, out.string().c_str(), w, h);
+    return setBuf(out.string());
+}
+
 const char* makeEditProject(const char* sourcePath) {
     if (!sourcePath || !*sourcePath) return nullptr;
     std::lock_guard<std::mutex> lk(s_bridgeMutex);
     s_projectBuf[0] = '\0';
-    std::string pathStr(sourcePath);
-    // (#2944/#2952) 惰性背景请求后缀:
-    //   "#bg<N>"         → 完整整页背景(不删对象, 与看图 decode 完全同源)
-    //   "#bgnt<N>"       → 去文字版(删全部顶层 TEXT; 兜底)
-    //   "#bgrm<N>:<csv>" → 逐项去文字(#2952 单一显示谓词状态机: 只删 csv 所列
-    //                      顶层 TEXT objIndex, 会话背景=原文−被编辑项, 画面=
-    //                      背景∪文本层烘焙项; 未编辑项恒由 PDFium 渲染不重排)
-    // PNG 落盘 → 路径返回(宿主解码建/回填 "P{N+1} PDF 背景"层;
-    // 持锁序 bridge→pdfium 与全页提取一致无死锁)
-    {
-        auto bgPos = pathStr.find("#bg");
-        if (bgPos != std::string::npos) {
-            bool removeAllText = pathStr.compare(bgPos + 3, 2, "nt") == 0;
-            bool rmMode = pathStr.compare(bgPos + 3, 2, "rm") == 0;
-            size_t numOff = bgPos + 3 + ((removeAllText || rmMode) ? 2 : 0);
-            int bgPage = atoi(pathStr.c_str() + numOff);
-            std::string tag = "_bg.png";
-            std::vector<int> rmObjs;
-            if (rmMode) {
-                size_t colon = pathStr.find(':', numOff);
-                if (colon != std::string::npos) {
-                    size_t q = colon + 1;
-                    while (q < pathStr.size()) {
-                        size_t comma = pathStr.find(',', q);
-                        rmObjs.push_back(atoi(pathStr.c_str() + q));
-                        if (comma == std::string::npos) break;
-                        q = comma + 1;
-                    }
+
+    // 后缀分派: 最后一个 '#' 之后为 token(宿主可叠加 "src#p3#bg1" 形态 →
+    // token=bg1, real=src#p3 由处理者再剥页键)。token 非已知形态 → 整串是物理
+    // 路径(文件名可含 '#')。
+    const std::string pathStr(sourcePath);
+    std::string real = pathStr, token;
+    auto hashPos = pathStr.rfind('#');
+    if (hashPos != std::string::npos) {
+        std::string t = pathStr.substr(hashPos + 1);
+        if (isSuffixToken(t)) {
+            real = pathStr.substr(0, hashPos);
+            token = t;
+        }
+    }
+
+    // ---- #bg<N> / #bgnt<N> / #bgrm<N>:<csv> — 惰性背景(#2952 语义不变) ----
+    if (token.rfind("bg", 0) == 0) {
+        // token 已剥去 '#': "bgN"/"bgntN"/"bgrmN:<csv>" → 数字起始偏移 = 2 (+2 变体)
+        bool removeAllText = token.compare(2, 2, "nt") == 0;
+        bool rmMode = token.compare(2, 2, "rm") == 0;
+        size_t numOff = 2 + ((removeAllText || rmMode) ? 2 : 0);
+        int bgPage = atoi(token.c_str() + numOff);
+        std::string tag = "_bg.png";
+        std::vector<int> rmObjs;
+        if (rmMode) {
+            size_t colon = token.find(':', numOff);
+            if (colon != std::string::npos) {
+                size_t q = colon + 1;
+                while (q < token.size()) {
+                    size_t comma = token.find(',', q);
+                    rmObjs.push_back(atoi(token.c_str() + q));
+                    if (comma == std::string::npos) break;
+                    q = comma + 1;
                 }
-                // 缓存名含删除集签名: 不同删除集不得复用同一 PNG(陈旧=重影/消失)
-                uint64_t h = 14695986419422450485ULL;
-                for (int v : rmObjs) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
-                char tb[32];
-                snprintf(tb, sizeof tb, "_rm%llx.png", (unsigned long long)h);
-                tag = tb;
-            } else if (removeAllText) {
-                tag = "_bgnt.png";
             }
-            pathStr.resize(bgPos);
-            auto hashPos = pathStr.find("#p");       // 混合后缀防御剥离
-            if (hashPos != std::string::npos) pathStr.resize(hashPos);
-            if (bgPage < 0 || pathStr.empty()) return nullptr;
-            pdfvec::PageBg bg;
-            // (#15007) 编辑画布DPI与看图渲染kDecodeDpi(150)统一: 画布像素=看图位图分辨率, 编辑显示不再放大模糊
-            if (!pdfvec::renderPageBackgroundOnly(pathStr, bgPage, 150.0, bg, removeAllText,
-                                                  rmMode ? &rmObjs : nullptr)) {
-                fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败%s: %s p%d\n",
-                        (removeAllText || rmMode) ? "(去文字)" : "", pathStr.c_str(), bgPage);
-                return nullptr;
-            }
-            std::string png = pdffcc::encodePngRgba(bg.rgba, bg.w, bg.h);
-            if (png.empty()) return nullptr;
-            std::filesystem::path src(pathStr);
-            std::error_code ec;
-            auto cacheDir = src.parent_path() / ".fcc_cache";
-            std::filesystem::create_directories(cacheDir, ec);
-            std::filesystem::path out = cacheDir /
-                (src.stem().string() + "_p" + std::to_string(bgPage) + tag);
-            FILE* f = nullptr;
-#ifdef _WIN32
-            std::wstring wp(out.wstring());
-            f = _wfopen(wp.c_str(), L"wb");
-#else
-            f = fopen(out.string().c_str(), "wb");
-#endif
-            if (!f) {   // 缓存目录不可写 → %TEMP% 回退
-                out = std::filesystem::temp_directory_path(ec) /
-                    (src.stem().string() + "_p" + std::to_string(bgPage) + tag);
-                if (ec) return nullptr;
-#ifdef _WIN32
-                std::wstring wp2(out.wstring());
-                f = _wfopen(wp2.c_str(), L"wb");
-#else
-                f = fopen(out.string().c_str(), "wb");
-#endif
-            }
-            if (!f) return nullptr;
-            size_t wn = fwrite(png.data(), 1, png.size(), f);
-            fclose(f);
-            if (wn != png.size()) return nullptr;
-            if (out.string().size() >= sizeof s_projectBuf) return nullptr;
-            strncpy(s_projectBuf, out.string().c_str(), sizeof s_projectBuf - 1);
-            s_projectBuf[sizeof s_projectBuf - 1] = '\0';
-            return s_projectBuf;
+            // 缓存名含删除集签名: 不同删除集不得复用同一 PNG(陈旧=重影/消失)
+            uint64_t h = 14695986419422450485ULL;
+            for (int v : rmObjs) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
+            char tb[32];
+            snprintf(tb, sizeof tb, "_rm%llx.png", (unsigned long long)h);
+            tag = tb;
+        } else if (removeAllText) {
+            tag = "_bgnt.png";
         }
+        auto hashPos2 = real.find("#p");       // 混合后缀防御剥离
+        if (hashPos2 != std::string::npos) real.resize(hashPos2);
+        if (bgPage < 0 || real.empty()) return nullptr;
+        pdfvec::PageBg bg;
+        if (!pdfvec::renderPageBackgroundOnly(real, bgPage, kEditDpi, bg, removeAllText,
+                                              rmMode ? &rmObjs : nullptr)) {
+            fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败%s: %s p%d\n",
+                    (removeAllText || rmMode) ? "(去文字)" : "", real.c_str(), bgPage);
+            return nullptr;
+        }
+        std::string png = pdffcc::encodePngRgba(bg.rgba, bg.w, bg.h);
+        if (png.empty()) return nullptr;
+        std::filesystem::path src(real);
+        bool okDir = false;
+        auto cache = cacheDirFor(src, &okDir);
+        if (!okDir) return nullptr;
+        auto out = cache / (src.stem().string() + "_p" + std::to_string(bgPage) + tag);
+        if (!writeFileLocal(out, png)) return nullptr;
+        return setBuf(out.string());
     }
-    // 页号来源: 宿主虚拟条目 source 串的 "#pN" 后缀(0-based, 翻页/预览条依赖的约定);
-    // 无后缀 → 回退翻页同步页号(s_curPage, 本函数已持锁故直读变量不可调 currentPage())
+
+    // ---- #pgN — 增量提取单页图层片段(#2960) ----
+    if (token.rfind("pg", 0) == 0) {
+        auto hashPos2 = real.find("#p");
+        if (hashPos2 != std::string::npos) real.resize(hashPos2);
+        return servePageFragment(real, atoi(token.c_str() + 2));
+    }
+
+    // ---- #thN[:maxDim] — 单页缩略图(#2960) ----
+    if (token.rfind("th", 0) == 0) {
+        auto hashPos2 = real.find("#p");
+        if (hashPos2 != std::string::npos) real.resize(hashPos2);
+        int page = atoi(token.c_str() + 2);
+        size_t colon = token.find(':', 2);
+        int maxDim = (colon != std::string::npos) ? atoi(token.c_str() + colon + 1) : 0;
+        return serveThumbnail(real, page, maxDim);
+    }
+
+    // ---- 无后缀 / "#pN": 懒提取入口页 ----
+    std::filesystem::path src(real);
+    if (src.empty()) return nullptr;
     int entryPage = -1;
+    if (!token.empty()) entryPage = atoi(token.c_str() + (token[0] == 'p' ? 1 : 0));
+    if (entryPage < 0) entryPage = s_curPage;
+
+    auto proj = mainProjectPathFor(src);
+    if (proj.empty()) return nullptr;
+
+    // 兼容(#2960): 既有工程已含多页图层(旧全量工程 / #pgN 增量合并过) →
+    // 不重提取(懒初始化会把其他页图层冲掉), 直返既有路径。
     {
-        auto hashPos = pathStr.find("#p");
-        if (hashPos != std::string::npos) {
-            entryPage = atoi(pathStr.c_str() + hashPos + 2);
-            pathStr.resize(hashPos);
+        pdffcc::FccProjectIn in;
+        if (pdffcc::loadFccProjectCurves(proj.string(), in) &&
+            in.metadataJson.find("\"pdf_all_pages\"") != std::string::npos) {
+            std::set<int> pages;
+            for (const auto& l : in.layers)
+                if (l.page >= 0) pages.insert(l.page);
+            if (pages.size() > 1) {
+                fprintf(stderr, "[pdf-bridge] 既有全量/多页工程, 跳过重提取: %s pages=%d\n",
+                        proj.string().c_str(), (int)pages.size());
+                return setBuf(proj.string());
+            }
         }
     }
-    if (entryPage < 0) entryPage = s_curPage;
-    std::filesystem::path src(pathStr);
-    std::error_code ec;
-    auto dir = src.parent_path();
-    auto stem = src.stem().string();
-    auto cacheDir = dir / ".fcc_cache";
-    std::filesystem::path proj;
-    bool cacheOk = std::filesystem::exists(dir, ec);
-    if (cacheOk) {
-        std::filesystem::create_directories(cacheDir, ec);
-        if (ec) cacheOk = false;
-    }
-    if (cacheOk) {
-        // 探测: 缓存目录可写(临时文件写删)
-        auto probe = cacheDir / ".fcc_probe.tmp";
-        FILE* f = nullptr;
-#ifdef _WIN32
-        std::wstring wp(probe.wstring());
-        f = _wfopen(wp.c_str(), L"wb");
-#else
-        f = fopen(probe.string().c_str(), "wb");
-#endif
-        if (!f) cacheOk = false;
-        else { fclose(f); std::filesystem::remove(probe, ec); }
-    }
-    if (cacheOk) {
-        // (#2944) 全页工程: 一个 PDF 一个工程文件(页号只决定画布/背景, 不再入名)
-        proj = cacheDir / (stem + ".fcc");
-    } else {
-        auto tmp = std::filesystem::temp_directory_path(ec);
-        if (ec) return nullptr;
-        proj = tmp / (stem + ".fcc");
-    }
-    // 转换(物理路径 + entryPage; 全页提取, 每图层带 page 归宿)
+
     pdfvec::ExtractOptions opt;
-    opt.dpi = 150.0;   // (#15007) 与看图渲染kDecodeDpi(150)统一: 编辑画布=PDF页原生渲染分辨率
+    opt.dpi = kEditDpi;
     pdffcc::FccProject projData;
     pdfvec::ExtractStats stats;
-    if (!pdfvec::extractPdfAllPages(pathStr, entryPage, projData, opt, &stats)) {
-        fprintf(stderr, "[pdf-bridge] 全页提取失败: %s entry=%d\n", pathStr.c_str(), entryPage);
+    if (!pdfvec::extractPdfLazy(real, entryPage, projData, opt, &stats)) {
+        fprintf(stderr, "[pdf-bridge] 入口页懒提取失败: %s entry=%d\n",
+                real.c_str(), entryPage);
         return nullptr;
     }
     if (!pdffcc::saveFccProject(proj.string(), projData)) {
         fprintf(stderr, "[pdf-bridge] 工程落盘失败: %s\n", proj.string().c_str());
         return nullptr;
     }
-    fprintf(stderr, "[pdf-bridge] 编辑工程: %s entry=P%d pages=%d/%d "
-                    "(fill=%d stroke=%d removed=%d failed=%d)\n",
-            proj.string().c_str(), entryPage + 1, stats.pagesExtracted,
-            stats.pagesExtracted + stats.pagesFailed,
-            stats.curvesFill, stats.curvesStroke, stats.pathsRemoved, stats.pagesFailed);
-    if (proj.string().size() >= sizeof s_projectBuf) return nullptr;
-    strncpy(s_projectBuf, proj.string().c_str(), sizeof s_projectBuf - 1);
-    s_projectBuf[sizeof s_projectBuf - 1] = '\0';
-    return s_projectBuf;
+    fprintf(stderr, "[pdf-bridge] 编辑工程(懒·仅入口页): %s entry=P%d layers=%d "
+                    "(fill=%d stroke=%d img=%d removed=%d)\n",
+            proj.string().c_str(), entryPage + 1, (int)projData.layers.size(),
+            stats.curvesFill, stats.curvesStroke, stats.imagesExtracted,
+            stats.pathsRemoved);
+    return setBuf(proj.string());
 }
 
 int saveBackToSource(const char* sourcePath, const char* projectPath) {

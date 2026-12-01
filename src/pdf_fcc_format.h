@@ -124,6 +124,18 @@ struct FccProjectIn {
 };
 bool loadFccProjectCurves(const std::string& path, FccProjectIn& out);
 
+// ---------------------------------------------------------------- (#2960) 增量基线合并
+// 工程 sidecar 路径({dir}/.fcc_cache/{含扩展文件名}.fcc.json; saveFccProject 同口径,
+// 宿主保存时 collectFcpMetadata 原样读它并嵌入 metadata.json)
+std::string fccSidecarPath(const std::string& projectPath);
+
+// sidecar metadata "页键表"合并(key=pdf_page_sigs/pdf_obj_sigs/pdf_img_sigs/
+// pdf_text_sigs; value="p:v" 单页条目)。同页旧条目被替换, 其余页条目保留;
+// value=nullptr → 删除该页条目。sidecar 缺失 → 以工程 ZIP 内 metadata.json 为基。
+// 值串只含 hex/分号/数字(无 JSON 转义), 与写回侧解析同口径。
+bool mergeSidecarPageEntry(const std::string& projectPath, const char* key,
+                           int page, const std::string* value);
+
 // ---------------------------------------------------------------- (#2944) 页签名(写回基线)
 // 页签名: 该页全部 curve 层(底→顶序)的 visible/opacity/曲线串联合 —
 // bg 位图层(派生数据)不参与; 与 metadata 基线相等 = 页未被编辑(写回跳过)

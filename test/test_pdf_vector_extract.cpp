@@ -68,8 +68,9 @@ int main() {
     CHECK(proj.layers[0].page == 0 && proj.layers[1].page == 0, "layers carry page=0");
 
     // 计数(弹性: PDFium 对象划分可能合并相邻同状态路径)
+    // (#2951 同源架构) 背景=完整整页渲染, 不删对象 → pathsRemoved 恒 0
     CHECK(stats.pathsExtracted >= 7, "paths extracted >= 7");
-    CHECK(stats.pathsRemoved >= 7, "paths removed >= 7");
+    CHECK(stats.pathsRemoved == 0, "background render strips nothing (#2951 same-source)");
     CHECK(stats.formObjects >= 1, "form recursed");
     // (#2947文本层) TEXT 对象不再计入 ignored, 独立成文本层
     size_t textLayers = 0;
@@ -114,19 +115,20 @@ int main() {
     CHECK(foundBlueStroke, "blue stroke style (width 2pt)");
     CHECK(foundRedFill, "red fill style");
 
-    // ---- 背景剥离验证: 透明底 bg = 剩余内容(文本已成独立层, 矢量已剥) ----
-    // (#2947) bg 不再含文字像素; 蓝矩形像素(RGB 0,0,255 且非透明)应不存在
+    // ---- (#2951 同源架构) 背景=完整整页 PDFium 渲染(与看图 decode 同源) ----
+    // 矢量/文本像素照旧留在 bg(宿主按 pdfObjSkipRender/textItemUnedited 未编辑时
+    // 不叠加自有层 → 画面无双叠); 提取侧曲线/文本层数据仍完整持久化。
     {
         std::vector<uint8_t> bgpx = bgL ? bgL->rgba : std::vector<uint8_t>();
-        int bluePx = 0, textPx = 0;
+        int bluePx = 0, inkPx = 0;
         for (size_t i = 0; i < bgpx.size(); i += 4) {
             if (bgpx[i + 3] > 0 && bgpx[i] == 0 && bgpx[i+1] == 0 && bgpx[i+2] == 255) bluePx++;
-            if (bgpx[i + 3] > 0) textPx++;
+            if (bgpx[i + 3] > 0) inkPx++;
         }
-        CHECK(bluePx == 0, "background has no blue rect (stripped)");
-        CHECK(textLayers >= 1 && textPx == 0,
-              "background has no text pixels (text lives in own layers #2947)");
-        printf("  [info] bg px=%d textLayers=%zu\n", textPx, textLayers);
+        CHECK(bluePx > 0, "background carries vector pixels (same-source render)");
+        CHECK(textLayers >= 1 && inkPx > bluePx,
+              "background also carries text pixels (#2951 full page)");
+        printf("  [info] bg px=%d blue=%d textLayers=%zu\n", inkPx, bluePx, textLayers);
     }
 
     // ---- 落盘+重读闭环 ----
@@ -189,6 +191,86 @@ int main() {
             CHECK(pgMax >= 1, "all-pages: layers from >1 page present");
             printf("  [info] all-pages layers=%zu pages=%d maxPage=%d fill=%d stroke=%d\n",
                    ap.layers.size(), ast.pagesExtracted, pgMax, ast.curvesFill, ast.curvesStroke);
+        }
+    }
+
+    // ---- (#2960) 懒加载转换层: 几何摘要 / 仅入口页 / 单页片段 / 缩略图 ----
+    {
+        std::error_code ec;
+        auto mp2 = (std::filesystem::temp_directory_path() / "fcc_vec_extract" / "lazy.pdf").string();
+        std::filesystem::remove(mp2, ec);
+        std::filesystem::copy_file("test_multipage.pdf", mp2, ec);
+        if (ec) printf("[SKIP] test_multipage.pdf 缺失\n");
+        else {
+            // 几何摘要: 每页一条(不遍历对象), cw/ch 与提取同口径
+            std::vector<pdfvec::PageGeom> geoms;
+            CHECK(pdfvec::pdfPageGeometries(mp2, opt.dpi, opt.maxPixels, geoms),
+                  "#2960 page geometries");
+            CHECK(geoms.size() >= 2, "#2960 geometry covers every page");
+            bool geomOk = !geoms.empty();
+            for (size_t i = 0; i < geoms.size(); i++) {
+                if (geoms[i].page != (int)i) geomOk = false;
+                if (geoms[i].wPt > 0 && geoms[i].hPt > 0) {
+                    int cw = (int)(geoms[i].wPt * opt.dpi / 72.0 + 0.5);
+                    int ch = (int)(geoms[i].hPt * opt.dpi / 72.0 + 0.5);
+                    if (geoms[i].cw != cw || geoms[i].ch != ch) geomOk = false;
+                }
+            }
+            CHECK(geomOk, "#2960 geometry px canvas matches dpi formula");
+
+            // 懒提取: 仅入口页图层 + 全页几何 metadata + 基线只含入口页
+            FccProject lazyP; ExtractStats lst;
+            CHECK(extractPdfLazy(mp2, 0, lazyP, opt, &lst), "#2960 lazy extract ok");
+            CHECK(lazyP.canvasW > 0 && lazyP.canvasH > 0, "#2960 lazy canvas valid");
+            int lazyMax = -1;
+            for (const auto& l : lazyP.layers) lazyMax = std::max(lazyMax, l.page);
+            CHECK(lazyMax == 0, "#2960 lazy: layers only entry page");
+            CHECK(lazyP.metadataJson.find("\"pdf_all_pages\":1") != std::string::npos,
+                  "#2960 lazy meta all-pages flag");
+            CHECK(lazyP.metadataJson.find("\"pdf_page_sigs\":\"0:") != std::string::npos,
+                  "#2960 lazy baseline entry page only");
+            int geomJson = 0;
+            {
+                size_t pos = lazyP.metadataJson.find("\"pdf_pages\"");
+                size_t lb = pos == std::string::npos ? std::string::npos : lazyP.metadataJson.find('[', pos);
+                size_t rb = lb == std::string::npos ? std::string::npos : lazyP.metadataJson.find(']', lb);
+                if (lb != std::string::npos && rb != std::string::npos)
+                    for (size_t i = lb; i < rb; i++) if (lazyP.metadataJson[i] == '{') geomJson++;
+            }
+            CHECK(geomJson == (int)geoms.size(), "#2960 lazy pdf_pages entries == page count");
+
+            // 增量片段: 画布基准换算 + 无背景层 + 基线与工程图层重算逐位一致
+            FccProject frag; pdfvec::PageBaselines fb; ExtractStats fst;
+            CHECK(pdfvec::extractPdfPageFragment(mp2, 1, 400, 300, frag, fb, opt, &fst),
+                  "#2960 fragment extract page 1");
+            CHECK(frag.canvasW == 400 && frag.canvasH == 300, "#2960 fragment canvas override");
+            bool fragPageOk = true, fragNoBg = true, fragNamed = true;
+            for (const auto& l : frag.layers) {
+                if (l.page != 1) fragPageOk = false;
+                if (l.type == "normal" && !l.image) fragNoBg = false;   // 背景由 #bgN
+                std::string pfx = "P2 ";
+                if (l.name.compare(0, pfx.size(), pfx) != 0) fragNamed = false;
+            }
+            CHECK(fragPageOk, "#2960 fragment layers归属 page 1");
+            CHECK(fragNoBg, "#2960 fragment 不含背景层");
+            CHECK(fragNamed, "#2960 fragment 层名带页 id 前缀");
+            std::vector<const FccLayer*> gl;
+            for (const auto& l : frag.layers) gl.push_back(&l);
+            CHECK(frag.layers.empty() || fb.pageSig == pdffcc::fccPageSigFromLayers(gl),
+                  "#2960 fragment page sig == 图层重算(写回未编辑判定依据)");
+            printf("  [info] #2960 lazy layers=%zu frag layers=%zu sigs obj=%zu img=%zu text=%zu\n",
+                   lazyP.layers.size(), frag.layers.size(),
+                   fb.objSigs.size(), fb.imgSigs.size(), fb.textSigs.size());
+
+            CHECK(!pdfvec::extractPdfPageFragment(mp2, 999, 0, 0, frag, fb, opt, nullptr),
+                  "#2960 fragment 越界页拒绝");
+
+            // 单页缩略图: 等比长边 <= maxDim
+            std::vector<uint8_t> th; int tw = 0, thh = 0;
+            CHECK(pdfvec::renderPageThumbnail(mp2, 1, 64, th, tw, thh), "#2960 thumbnail render");
+            CHECK(tw > 0 && thh > 0 && std::max(tw, thh) <= 64 &&
+                  th.size() == (size_t)tw * thh * 4, "#2960 thumbnail honors maxDim");
+            printf("  [info] #2960 thumb=%dx%d\n", tw, thh);
         }
     }
 

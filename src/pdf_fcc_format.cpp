@@ -815,7 +815,8 @@ static bool writeFileBytes(const std::string& path, const std::string& data) {
 // .fcc 落盘: STORED ZIP(mimetype → data/layerN.png[+data/blank.png] → stack.xml → metadata.json)
 // 像素层全部画布尺寸(规避 Krita top-down 误判); 空 rgba 曲线层共享 blank 条目
 bool saveFccProject(const std::string& path, const FccProject& proj) {
-    if (proj.canvasW <= 0 || proj.canvasH <= 0 || proj.layers.empty()) return false;
+    // (#2960) 图层可为空(增量片段=该页无可提取对象); 画布必须有效
+    if (proj.canvasW <= 0 || proj.canvasH <= 0) return false;
     std::vector<ZipEntry> entries;
     // mimetype(必须第一个)
     ZipEntry me;
@@ -944,24 +945,18 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
     // readSidecarFccJson: fname 含 .fcc 扩展); 编辑保存时自动嵌回 metadata
     // → 写回钩子读 fcc_edit_source
     if (!proj.metadataJson.empty()) {
-        std::string dir;
-        std::string fname = path;
-        auto slash = path.find_last_of("/\\");
-        if (slash != std::string::npos) {
-            dir = path.substr(0, slash);
-            fname = path.substr(slash + 1);
-        }
-        std::string sidecarDir = (dir.empty() ? ".fcc_cache" : dir + "/.fcc_cache");
+        std::string sc = fccSidecarPath(path);
 #ifdef _WIN32
         {
             // 目录创建(UTF-8 转宽)
+            std::string sidecarDir = sc.substr(0, sc.find_last_of("/\\"));
             std::wstring ws;
             ws.resize(MultiByteToWideChar(CP_UTF8, 0, sidecarDir.c_str(), -1, nullptr, 0) - 1);
             MultiByteToWideChar(CP_UTF8, 0, sidecarDir.c_str(), -1, ws.data(), (int)ws.size() + 1);
             CreateDirectoryW(ws.c_str(), nullptr);  // 已存在=ERROR_ALREADY_EXISTS, 无害
         }
 #endif
-        writeFileBytes(sidecarDir + "/" + fname + ".fcc.json", proj.metadataJson);
+        writeFileBytes(sc, proj.metadataJson);
     }
     return true;
 }
@@ -1145,5 +1140,97 @@ bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
     readZipStore(bytes, "metadata.json", out.metadataJson);
     return true;
 }
+
+// ---------------------------------------------------------------- (#2960) 增量基线合并
+std::string fccSidecarPath(const std::string& projectPath) {
+    std::string dir, fname = projectPath;
+    auto slash = projectPath.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        dir = projectPath.substr(0, slash);
+        fname = projectPath.substr(slash + 1);
+    }
+    return (dir.empty() ? ".fcc_cache" : dir + "/.fcc_cache") + "/" + fname + ".fcc.json";
+}
+
+// "p:v,p:v" → 有序表(非法条目丢弃; 值内无逗号/引号)
+static void parsePageTable(const std::string& v,
+                           std::vector<std::pair<int, std::string>>& out) {
+    size_t p = 0;
+    while (p < v.size()) {
+        size_t comma = v.find(',', p);
+        std::string item = v.substr(p, comma == std::string::npos ? std::string::npos : comma - p);
+        size_t colon = item.find(':');
+        if (colon != std::string::npos)
+            out.push_back({atoi(item.c_str()), item.substr(colon + 1)});
+        if (comma == std::string::npos) break;
+        p = comma + 1;
+    }
+}
+
+static std::string buildPageTable(const std::vector<std::pair<int, std::string>>& t) {
+    std::string s;
+    for (const auto& kv : t) {
+        if (!s.empty()) s += ",";
+        s += std::to_string(kv.first) + ":" + kv.second;
+    }
+    return s;
+}
+
+// metadata JSON 字符串键读取(值须无转义字符 — 基线串均为 hex/分号/数字)
+static bool metaGetStrKey(const std::string& json, const char* key, std::string& out) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return false;
+    size_t vEnd = json.find('"', p + pat.size());
+    if (vEnd == std::string::npos) return false;
+    out = json.substr(p + pat.size(), vEnd - p - pat.size());
+    return true;
+}
+
+bool mergeSidecarPageEntry(const std::string& projectPath, const char* key,
+                           int page, const std::string* value) {
+    if (!key || projectPath.empty()) return false;
+    std::string sc = fccSidecarPath(projectPath);
+    std::string meta;
+    if (!readFileBytes(sc, meta) || meta.empty()) {
+        // sidecar 缺失 → 以工程 ZIP 内 metadata.json 为基(不丢 fcc_edit_source 等键)
+        std::string bytes;
+        if (readFileBytes(projectPath, bytes)) {
+            std::string m;
+            if (readZipStore(bytes, "metadata.json", m)) meta = m;
+        }
+    }
+    if (meta.empty()) meta = "{}";
+    std::vector<std::pair<int, std::string>> table;
+    std::string cur;
+    if (metaGetStrKey(meta, key, cur)) parsePageTable(cur, table);
+    std::vector<std::pair<int, std::string>> next;
+    for (auto& kv : table)
+        if (kv.first != page) next.push_back(std::move(kv));
+    if (value) next.push_back({page, *value});
+    std::sort(next.begin(), next.end(),
+              [](const std::pair<int, std::string>& a, const std::pair<int, std::string>& b) {
+                  return a.first < b.first;
+              });
+    std::string newVal = buildPageTable(next);
+
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = meta.find(pat);
+    if (p != std::string::npos) {
+        size_t vEnd = meta.find('"', p + pat.size());
+        if (vEnd == std::string::npos) return false;
+        meta = meta.substr(0, p + pat.size()) + newVal + meta.substr(vEnd);
+    } else {
+        size_t rb = meta.rfind('}');
+        if (rb == std::string::npos) return false;
+        std::string prefix = meta.substr(0, rb);
+        if (prefix.size() > 1 && prefix.back() != '{')
+            meta = prefix + ",\"" + key + "\":\"" + newVal + "\"}";
+        else
+            meta = prefix + "\"" + key + "\":\"" + newVal + "\"}";
+    }
+    return writeFileBytes(sc, meta);
+}
+
 
 } // namespace pdffcc

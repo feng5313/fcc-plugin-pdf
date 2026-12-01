@@ -124,7 +124,8 @@ int main() {
         CHECK(std::fabs(p1img2->scaleX * p1img2->w - 380 * P) < 1.5, "p1 img2 dispW ~507px");
         CHECK(std::fabs(p1img2->scaleX - p1img2->scaleY) > 0.2, "p1 img2 non-uniform scale");
     }
-    // bg 透明性: p1 bg 层图像区域 alpha=0(图像剥离); 文本成独立文本层(#2947)
+    // (#2951 同源架构) bg=完整整页渲染: 图像区域像素保留(alpha>0), 图像对象同时
+    // 独立成像素层, 宿主未编辑时跳过自有层叠加; 文本成独立文本层(#2947)
     const FccLayer* p1bg = nullptr;
     const FccLayer* p1text = nullptr;
     for (const auto& l : proj.layers) {
@@ -141,7 +142,7 @@ int main() {
     if (p1bg && p1bg->rgba.size() == (size_t)proj.canvasW * proj.canvasH * 4) {
         int cx = (int)(200 * P), cy = (int)(260 * P);   // 图1中心
         const uint8_t* px = p1bg->rgba.data() + ((size_t)cy * proj.canvasW + cx) * 4;
-        CHECK(px[3] == 0, "bg alpha=0 inside image bbox (image stripped)");
+        CHECK(px[3] > 0, "bg carries image pixels (#2951 same-source render)");
     }
     // metadata 基线键: pdf_img_sigs 两页条目
     {

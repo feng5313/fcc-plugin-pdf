@@ -1,5 +1,7 @@
 // test_pdf_edit_bridge.cpp — v47 编辑桥集成测试
-// makeEditProject: (#2944) 全页提取→单一工程落盘(源同目录 .fcc_cache/<stem>.fcc)→静态缓冲
+// makeEditProject: (#2960) 无后缀=懒提取仅入口页 → 单一工程落盘(源同目录
+//   .fcc_cache/<stem>.fcc); "#pgN"=增量片段(.fcc_cache/<stem>_pgN.fcc) + 该页基线
+//   并入主工程 sidecar; "#thN[:maxDim]"=单页缩略图 PNG。"#bg*" 惰性背景不变。
 // saveBackToSource: 模式从工程 metadata fcc_writeback_mode 解析; 按图层 page 分发回各页
 #define NOMINMAX   // fpdfview 头链引入 windows.h: 屏蔽 min/max 宏污染 std::max
 #include "../src/pdf_edit_bridge.h"
@@ -8,6 +10,8 @@
 #include "../3rd/pdfium/include/fpdf_edit.h"   // (#2947) 页对象类型计数(TEXT 保留断言)
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -25,6 +29,41 @@ static int g_fail = 0, g_pass = 0;
 static bool nameMatchesPage(const std::string& name, int page) {
     std::string pfx = "P" + std::to_string(page + 1) + " ";
     return page >= 0 && name.compare(0, pfx.size(), pfx) == 0;
+}
+
+// 读文件字节(UTF-8 路径转宽, 失败返回空)
+static std::vector<uint8_t> readBytesLocal(const std::string& p) {
+    std::ifstream is(std::filesystem::path(p), std::ios::binary);
+    if (!is) return {};
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(is)),
+                                std::istreambuf_iterator<char>());
+}
+
+// metadata 字符串键值提取(值无转义字符; 键缺失返回空串)
+static std::string metaVal(const std::string& json, const char* key) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return {};
+    size_t e = json.find('"', p + pat.size());
+    if (e == std::string::npos) return {};
+    return json.substr(p + pat.size(), e - p - pat.size());
+}
+
+// FccLayerIn → FccLayer 全字段(模拟宿主把片段图层铺进主工程; 像素不参与签名)
+static pdffcc::FccLayer layerFromIn(const pdffcc::FccLayerIn& l) {
+    pdffcc::FccLayer o;
+    o.name = l.name; o.type = l.type; o.page = l.page;
+    o.vectorMode = l.vectorMode; o.visible = l.visible; o.opacity = l.opacity;
+    o.curves = l.curves;
+    o.offX = l.offX; o.offY = l.offY; o.scaleX = l.scaleX; o.scaleY = l.scaleY;
+    o.rotation = l.rotation;
+    o.image = l.image; o.imgEdited = l.imgEdited; o.imgHash = l.imgHash;
+    o.imgBaseOffX = l.imgBaseOffX; o.imgBaseOffY = l.imgBaseOffY;
+    o.imgBaseScaleX = l.imgBaseScaleX; o.imgBaseScaleY = l.imgBaseScaleY;
+    o.imgMat = l.imgMat;
+    o.textboxes = l.textboxes;
+    o.objIdx = l.objIdx;
+    return o;
 }
 
 int main() {
@@ -110,6 +149,8 @@ int main() {
                 if (l.type == "curve") curveLayers++;
             }
             CHECK(tagged == (int)in.layers.size() && tagged > 0, "multi: all layers page-tagged");
+            // (#2960) 懒加载: 无后缀请求只提取入口页, 其他页不产图层
+            CHECK(maxPage == 0, "#2960 multi lazy: layers only for entry page");
             printf("  [info] multi layers=%d curveLayers=%d maxPage=%d\n",
                    (int)in.layers.size(), curveLayers, maxPage);
             // 几何表须覆盖全部页(与页号无关的写回基准)
@@ -204,6 +245,167 @@ int main() {
             CHECK(page0Curves == curvesOn0, "锚点之前的页内容不受影响");
             CHECK(newPageCurves >= 1 && newPageCurves <= 3, "新页按锚点落在原p1之前(idx1)并承载其曲线");
             CHECK(shiftedP1Curves >= curvesOn1, "原p1整体后移一位且保留自身内容+新增标记");
+        }
+    }
+
+    // ---- (#2960) 懒加载协议: 仅入口页 / #pgN 增量片段 / sidecar 基线 / #thN 缩略图 ----
+    {
+        auto pdfL = (tmp / "bridge_lazy.pdf").string();
+        std::filesystem::copy_file("test_multipage.pdf", pdfL, ec);
+        if (ec) { printf("[SKIP] test_multipage.pdf 缺失\n"); }
+        else {
+            pdfvec::ensurePdfiumInit();
+            setCurrentPage(0);
+
+            // 1) 无后缀 = 懒提取(仅入口页图层; metadata 仍含全页几何)
+            const char* pL = makeEditProject(pdfL.c_str());
+            CHECK(pL && *pL, "#2960 lazy project path returned");
+            std::string projL = pL ? std::string(pL) : "";
+            FccProjectIn in;
+            if (!projL.empty()) CHECK(pdffcc::loadFccProjectCurves(projL, in), "#2960 lazy reload");
+            int maxPage = -1;
+            for (const auto& l : in.layers) maxPage = std::max(maxPage, l.page);
+            CHECK(maxPage == 0, "#2960 lazy: 仅入口页图层(未解析全部页)");
+            std::vector<pdfvec::PageGeom> geoms;
+            CHECK(pdfvec::pdfPageGeometries(pdfL, 150.0, 8192, geoms), "#2960 page geometries");
+            int geomCount = 0;
+            {
+                size_t pos = in.metadataJson.find("\"pdf_pages\"");
+                size_t lb = pos == std::string::npos ? std::string::npos : in.metadataJson.find('[', pos);
+                size_t rb = lb == std::string::npos ? std::string::npos : in.metadataJson.find(']', lb);
+                if (lb != std::string::npos && rb != std::string::npos)
+                    for (size_t i = lb; i < rb; i++) if (in.metadataJson[i] == '{') geomCount++;
+            }
+            CHECK(geomCount == (int)geoms.size() && geomCount >= 2,
+                  "#2960 metadata pdf_pages covers every page(宿主列页行)");
+            {
+                std::string sigs = metaVal(in.metadataJson, "pdf_page_sigs");
+                CHECK(!sigs.empty() && sigs.find(',') == std::string::npos &&
+                      sigs.rfind("0:", 0) == 0, "#2960 baseline covers entry page only");
+            }
+
+            // 2) #pgN = 该页全部图层对象片段(不含背景; canvas=主工程画布)
+            const char* pf = makeEditProject((pdfL + "#pg1").c_str());
+            CHECK(pf && *pf, "#2960 #pg1 returns fragment path");
+            std::string frag = pf ? std::string(pf) : "";
+            CHECK(!frag.empty() && std::filesystem::exists(frag), "#2960 fragment file exists");
+            FccProjectIn fin;
+            if (!frag.empty()) CHECK(pdffcc::loadFccProjectCurves(frag, fin), "#2960 fragment reload");
+            CHECK(fin.canvasW == in.canvasW && fin.canvasH == in.canvasH,
+                  "#2960 fragment canvas == main project canvas");
+            bool allPage1 = true, hasBg = false, taggedFrag = true;
+            for (const auto& l : fin.layers) {
+                if (l.page != 1) allPage1 = false;
+                if (l.name.find("PDF 背景") != std::string::npos) hasBg = true;
+                if (!nameMatchesPage(l.name, l.page)) taggedFrag = false;
+            }
+            CHECK(allPage1 && taggedFrag, "#2960 fragment layers page-tagged to page 1");
+            CHECK(!hasBg, "#2960 fragment carries no PDF background layer(#bg 管线建层)");
+            CHECK(!metaVal(fin.metadataJson, "pdf_page_sigs").empty() &&
+                  metaVal(fin.metadataJson, "pdf_page_sigs").rfind("1:", 0) == 0,
+                  "#2960 fragment metadata carries page-1 baseline");
+            printf("  [info] #pg1 fragment layers=%d canvas=%dx%d obj=%zu img=%zu text=%zu\n",
+                   (int)fin.layers.size(), fin.canvasW, fin.canvasH,
+                   metaVal(fin.metadataJson, "pdf_obj_sigs").size(),
+                   metaVal(fin.metadataJson, "pdf_img_sigs").size(),
+                   metaVal(fin.metadataJson, "pdf_text_sigs").size());
+
+            // 3) sidecar 基线合并(宿主保存时 collectFcpMetadata 原样嵌入 metadata.json)
+            std::string sc = pdffcc::fccSidecarPath(projL);
+            auto scBytes = readBytesLocal(sc);
+            std::string scJson(scBytes.begin(), scBytes.end());
+            CHECK(!scJson.empty(), "#2960 sidecar readable");
+            CHECK(metaVal(scJson, "pdf_page_sigs").find("1:") != std::string::npos,
+                  "#2960 sidecar merged page-1 page sig");
+            CHECK(metaVal(scJson, "pdf_obj_sigs").find("1:") != std::string::npos,
+                  "#2960 sidecar merged page-1 obj baseline");
+            CHECK(scJson.find("\"pdf_all_pages\"") != std::string::npos &&
+                  scJson.find("\"fcc_edit_source\"") != std::string::npos &&
+                  scJson.find("\"pdf_pages\"") != std::string::npos,
+                  "#2960 sidecar keeps full-project keys(合并非覆盖)");
+
+            // 4) 幂等: 同页重复请求命中缓存(不重解析 → 文件 mtime 不变)
+            {
+                std::error_code e1, e2;
+                auto m1 = std::filesystem::last_write_time(frag, e1);
+                const char* pf2 = makeEditProject((pdfL + "#pg1").c_str());
+                auto m2 = std::filesystem::last_write_time(frag, e2);
+                CHECK(pf2 && std::string(pf2) == frag, "#2960 #pgN cache returns same path");
+                CHECK(!e1 && !e2 && m1 == m2, "#2960 #pgN cache hit(无重复解析)");
+            }
+
+            // 5) #thN[:maxDim] 单页缩略图 PNG
+            const char* pt = makeEditProject((pdfL + "#th1:64").c_str());
+            CHECK(pt && *pt, "#2960 #th1 returns thumbnail path");
+            if (pt) {
+                auto png = readBytesLocal(pt);
+                CHECK(png.size() > 24 && png[0] == 0x89 && png[1] == 'P' &&
+                      png[2] == 'N' && png[3] == 'G', "#2960 thumbnail is PNG");
+                if (png.size() > 24) {
+                    int w = (png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19];
+                    int h = (png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23];
+                    CHECK(w > 0 && w <= 64 && h > 0 && h <= 64, "#2960 thumbnail honors maxDim");
+                }
+            }
+
+            // 6) 片段图层并入主工程 + sidecar metadata → 写回: 全部页未编辑 →
+            //    writeback pagesWritten=0(源 PDF 字节不动 = 基线判定正确)
+            {
+                auto before = readBytesLocal(pdfL);
+                pdffcc::FccProject merged;
+                merged.canvasW = in.canvasW;
+                merged.canvasH = in.canvasH;
+                for (const auto& l : in.layers) merged.layers.push_back(layerFromIn(l));
+                for (const auto& l : fin.layers) merged.layers.push_back(layerFromIn(l));
+                merged.metadataJson = scJson;
+                CHECK(pdffcc::saveFccProject(projL, merged), "#2960 merged project saved");
+                CHECK(saveBackToSource(pdfL.c_str(), projL.c_str()) == 1,
+                      "#2960 writeback after lazy merge");
+                auto after = readBytesLocal(pdfL);
+                CHECK(before.size() == after.size() && before == after,
+                      "#2960 未编辑增量合并写回跳过(源 PDF 字节不动)");
+            }
+
+            // 6b) #bgN / #bgntN 惰性背景(#2952 语义回归: 后缀分派重写后须不变)
+            {
+                const char* pb = makeEditProject((pdfL + "#bg2").c_str());
+                CHECK(pb && *pb, "#2960 #bg2 returns PNG path");
+                CHECK(pb && std::string(pb).find("_p2_bg.png") != std::string::npos,
+                      "#2960 #bgN 缓存名含正确页号");
+                auto bgBytes = pb ? readBytesLocal(pb) : std::vector<uint8_t>();
+                CHECK(bgBytes.size() > 24 && bgBytes[0] == 0x89 && bgBytes[1] == 'P',
+                      "#2960 #bg2 output is PNG");
+                if (bgBytes.size() > 24 && geoms.size() > 2) {
+                    int bw = (bgBytes[16] << 24) | (bgBytes[17] << 16) | (bgBytes[18] << 8) | bgBytes[19];
+                    int bh = (bgBytes[20] << 24) | (bgBytes[21] << 16) | (bgBytes[22] << 8) | bgBytes[23];
+                    CHECK(bw == geoms[2].cw && bh == geoms[2].ch,
+                          "#2960 #bg2 尺寸=该页画布(页号错位=渲染错页)");
+                }
+                const char* pbn = makeEditProject((pdfL + "#bgnt2").c_str());
+                CHECK(pbn && std::string(pbn).find("_p2_bgnt.png") != std::string::npos,
+                      "#2960 #bgnt 去文字版缓存名(#2952 语义不变)");
+                const char* prm = makeEditProject((pdfL + "#bgrm2:1,3").c_str());
+                CHECK(prm && std::string(prm).find("_p2_rm") != std::string::npos &&
+                      std::string(prm).find(".png") != std::string::npos,
+                      "#2960 #bgrm 逐项去文字缓存名(删除集签名)");
+            }
+
+            // 7) 兼容: 既有工程含多页图层 → 无后缀请求不重提取(直返既有路径)
+            {
+                FccProjectIn keep;
+                CHECK(pdffcc::loadFccProjectCurves(projL, keep), "#2960 merged project reload");
+                int pagesWithLayers = 0;
+                std::set<int> pset;
+                for (const auto& l : keep.layers) if (l.page >= 0) pset.insert(l.page);
+                pagesWithLayers = (int)pset.size();
+                CHECK(pagesWithLayers >= 2, "#2960 merged project spans >1 page");
+                const char* again = makeEditProject(pdfL.c_str());
+                CHECK(again && std::string(again) == projL, "#2960 re-entry keeps multi-page project");
+                FccProjectIn keep2;
+                pdffcc::loadFccProjectCurves(projL, keep2);
+                CHECK(keep2.layers.size() == keep.layers.size(),
+                      "#2960 re-entry 未冲掉其他页图层");
+            }
         }
     }
 
