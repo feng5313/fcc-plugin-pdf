@@ -905,6 +905,15 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
         // fcc_curves 同风格原样写入, 不转义)
         if (l.type == "text" && !l.textboxes.empty())
             stackXml += " fcc_textboxes=\"" + l.textboxes + "\"";
+        // (#2952 D3/R4) 对象层锚点: 顶层对象序 csv(底层矢量/矢量/图像层)
+        if (!l.objIdx.empty()) {
+            std::string csv;
+            for (size_t i = 0; i < l.objIdx.size(); i++) {
+                if (i) csv += ",";
+                csv += std::to_string(l.objIdx[i]);
+            }
+            stackXml += " fcc_objidx=\"" + csv + "\"";
+        }
         stackXml += "/>\n";
     }
     stackXml += "  </stack>\n</image>\n";
@@ -1114,6 +1123,17 @@ bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
         }
         // (#2947文本层) 文本框集合(宿主保存/写回读取共用; 原样读, 与 fcc_curves 一致)
         li.textboxes = extractAttrLocal(rl.tag, "fcc_textboxes");
+        // (#2952 D3/R4) 对象层锚点 fcc_objidx="csv"(顶层对象序; 空缺=旧档/非对象层)
+        {
+            std::string csv = extractAttrLocal(rl.tag, "fcc_objidx");
+            size_t q = 0;
+            while (q < csv.size()) {
+                size_t comma = csv.find(',', q);
+                li.objIdx.push_back(atoi(csv.c_str() + q));
+                if (comma == std::string::npos) break;
+                q = comma + 1;
+            }
+        }
         layers.push_back(std::move(li));
     }
     // (#2944图像层) .fcc(fcp 容器, stack.xml 恒含 fcc_version)图层序规范为 bottom-up,

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <mutex>
 #include <filesystem>
 #ifdef _WIN32
@@ -38,21 +39,53 @@ const char* makeEditProject(const char* sourcePath) {
     std::lock_guard<std::mutex> lk(s_bridgeMutex);
     s_projectBuf[0] = '\0';
     std::string pathStr(sourcePath);
-    // (#2944) 惰性背景请求: "#bgN" 后缀(N=0-based 页号) → 渲染该页透明底背景
-    // (删全部可提取对象后仅非矢量内容) → PNG 落盘 → 路径返回(宿主解码建
-    // "P{N+1} PDF 背景"层; 持锁序 bridge→pdfium 与全页提取一致无死锁)
+    // (#2944/#2952) 惰性背景请求后缀:
+    //   "#bg<N>"         → 完整整页背景(不删对象, 与看图 decode 完全同源)
+    //   "#bgnt<N>"       → 去文字版(删全部顶层 TEXT; 兜底)
+    //   "#bgrm<N>:<csv>" → 逐项去文字(#2952 单一显示谓词状态机: 只删 csv 所列
+    //                      顶层 TEXT objIndex, 会话背景=原文−被编辑项, 画面=
+    //                      背景∪文本层烘焙项; 未编辑项恒由 PDFium 渲染不重排)
+    // PNG 落盘 → 路径返回(宿主解码建/回填 "P{N+1} PDF 背景"层;
+    // 持锁序 bridge→pdfium 与全页提取一致无死锁)
     {
         auto bgPos = pathStr.find("#bg");
         if (bgPos != std::string::npos) {
-            int bgPage = atoi(pathStr.c_str() + bgPos + 3);
+            bool removeAllText = pathStr.compare(bgPos + 3, 2, "nt") == 0;
+            bool rmMode = pathStr.compare(bgPos + 3, 2, "rm") == 0;
+            size_t numOff = bgPos + 3 + ((removeAllText || rmMode) ? 2 : 0);
+            int bgPage = atoi(pathStr.c_str() + numOff);
+            std::string tag = "_bg.png";
+            std::vector<int> rmObjs;
+            if (rmMode) {
+                size_t colon = pathStr.find(':', numOff);
+                if (colon != std::string::npos) {
+                    size_t q = colon + 1;
+                    while (q < pathStr.size()) {
+                        size_t comma = pathStr.find(',', q);
+                        rmObjs.push_back(atoi(pathStr.c_str() + q));
+                        if (comma == std::string::npos) break;
+                        q = comma + 1;
+                    }
+                }
+                // 缓存名含删除集签名: 不同删除集不得复用同一 PNG(陈旧=重影/消失)
+                uint64_t h = 14695986419422450485ULL;
+                for (int v : rmObjs) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
+                char tb[32];
+                snprintf(tb, sizeof tb, "_rm%llx.png", (unsigned long long)h);
+                tag = tb;
+            } else if (removeAllText) {
+                tag = "_bgnt.png";
+            }
             pathStr.resize(bgPos);
             auto hashPos = pathStr.find("#p");       // 混合后缀防御剥离
             if (hashPos != std::string::npos) pathStr.resize(hashPos);
             if (bgPage < 0 || pathStr.empty()) return nullptr;
             pdfvec::PageBg bg;
-            if (!pdfvec::renderPageBackgroundOnly(pathStr, bgPage, 96.0, bg)) {
-                fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败: %s p%d\n",
-                        pathStr.c_str(), bgPage);
+            // (#15007) 编辑画布DPI与看图渲染kDecodeDpi(150)统一: 画布像素=看图位图分辨率, 编辑显示不再放大模糊
+            if (!pdfvec::renderPageBackgroundOnly(pathStr, bgPage, 150.0, bg, removeAllText,
+                                                  rmMode ? &rmObjs : nullptr)) {
+                fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败%s: %s p%d\n",
+                        (removeAllText || rmMode) ? "(去文字)" : "", pathStr.c_str(), bgPage);
                 return nullptr;
             }
             std::string png = pdffcc::encodePngRgba(bg.rgba, bg.w, bg.h);
@@ -62,7 +95,7 @@ const char* makeEditProject(const char* sourcePath) {
             auto cacheDir = src.parent_path() / ".fcc_cache";
             std::filesystem::create_directories(cacheDir, ec);
             std::filesystem::path out = cacheDir /
-                (src.stem().string() + "_p" + std::to_string(bgPage) + "_bg.png");
+                (src.stem().string() + "_p" + std::to_string(bgPage) + tag);
             FILE* f = nullptr;
 #ifdef _WIN32
             std::wstring wp(out.wstring());
@@ -72,7 +105,7 @@ const char* makeEditProject(const char* sourcePath) {
 #endif
             if (!f) {   // 缓存目录不可写 → %TEMP% 回退
                 out = std::filesystem::temp_directory_path(ec) /
-                    (src.stem().string() + "_p" + std::to_string(bgPage) + "_bg.png");
+                    (src.stem().string() + "_p" + std::to_string(bgPage) + tag);
                 if (ec) return nullptr;
 #ifdef _WIN32
                 std::wstring wp2(out.wstring());
@@ -136,7 +169,7 @@ const char* makeEditProject(const char* sourcePath) {
     }
     // 转换(物理路径 + entryPage; 全页提取, 每图层带 page 归宿)
     pdfvec::ExtractOptions opt;
-    opt.dpi = 96.0;
+    opt.dpi = 150.0;   // (#15007) 与看图渲染kDecodeDpi(150)统一: 编辑画布=PDF页原生渲染分辨率
     pdffcc::FccProject projData;
     pdfvec::ExtractStats stats;
     if (!pdfvec::extractPdfAllPages(pathStr, entryPage, projData, opt, &stats)) {

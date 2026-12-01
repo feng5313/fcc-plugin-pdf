@@ -54,14 +54,18 @@ FS_MATRIX imageMatrixFromPlacement(const PageImage& base, double offX, double of
 void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
                       std::vector<pdffcc::FccCurve>& out, ExtractStats* st);
 
-// (#2944) 惰性背景渲染: 私有 doc 载入(不触碰磁盘文件), 删除该页全部可提取
-// 顶层对象 → GenerateContent → 透明底渲染 → RGBA(仅非矢量内容)
+// (#2944/#2952) 惰性背景渲染: 私有 doc 载入(不触碰磁盘文件)。
+// rmObjs=nullptr && removeAllText=false → 完整整页渲染(不删对象, 与看图 decode
+// 完全同源, viewdiff≈0); rmObjs → 删指定顶层序的**任意类型**对象(#2952 对象层
+// 真图层语义: 文本编辑会话逐项去文字 + 对象层可见性/删除/编辑统一背景删除集;
+// 序号与提取侧 objIndex 同源); removeAllText(#bgnt) → 删全部顶层 TEXT(兜底)。
 struct PageBg {
     int w = 0, h = 0;
     double wPt = 0, hPt = 0;
-    std::vector<uint8_t> rgba;    // 透明底 BGRA→RGBA 转换后
+    std::vector<uint8_t> rgba;    // 白底不透明 RGBA(与看图 decode 同源: PDF 透明区衬白底)
 };
 bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
-                              double dpi, PageBg& out);
+                              double dpi, PageBg& out, bool removeAllText = false,
+                              const std::vector<int>* rmObjs = nullptr);
 
 } // namespace pdfvec

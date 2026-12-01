@@ -83,6 +83,10 @@ struct FccLayer {
     // (#2947文本层) 文本框集合(fcc_textboxes 属性串, pdftxt::encodeTextBoxesAttr;
     // type="text"; 串内字段已量化 → 页签名可直接对串字节 hash)
     std::string textboxes;
+    // (#2952 D3/R4) 对象层锚点: 该层覆盖的页内顶层对象序(fcc_objidx="csv";
+    // 底层矢量/矢量层=组内全部对象序, 图像层=单对象序)。宿主据此把"对象层
+    // 可见性/删除/编辑"翻译为背景删除集(真图层语义), 未编辑时跳过渲染。
+    std::vector<int> objIdx;
 };
 
 struct FccProject {
@@ -109,6 +113,7 @@ struct FccLayerIn {
     double imgBaseOffX = 0, imgBaseOffY = 0, imgBaseScaleX = 1, imgBaseScaleY = 1;
     std::string src;         // 像素条目名(data/layerN.{png|webp|avif}), 空=无像素
     std::string textboxes;   // (#2947) fcc_textboxes 文本层内容串
+    std::vector<int> objIdx; // (#2952 D3/R4) fcc_objidx 对象层锚点(csv)
 };
 
 
