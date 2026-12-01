@@ -1,67 +1,13 @@
 # fcc PDF 插件（fcc-plugin-pdf）
 # fcc PDF Plugin — view PDFs in fcc just like images
 
-[fcc（风吹吹 / Fan See See）](https://github.com/feng5313/fcc) 看图软件的 PDF 文件格式插件：
-PDFium 渲染 + 多页翻页 + 文件关联与缩略图，让 fcc 像看图一样看 PDF。
+[fcc（风吹吹 / Fan See See）](https://github.com/feng5313/fcc) 看图软件的 PDF 文件格式插件。
 
-## 功能
-
-- **打开 PDF**：像打开图片一样在 fcc 中查看 PDF 文件（首页自动渲染）
-- **多页翻页**：与 fcc"切换图片"相同的操作（方向键、PageUp / PageDown、滚轮等）优先在 PDF 内翻页，翻到末页/首页后自动切换下一个/上一个文件；左下角页码角标显示当前页/总页数
-- **缩略图**：在资源管理器中直接显示 PDF 文件缩略图（复用 fcc 缩略图引擎）
-- **文件关联**：自动把 fcc 加入 .pdf 的"打开方式"列表，可设为默认 PDF 查看器
-
-## 安装
-
-### 方式一：从 fcc 插件市场安装（推荐）
-
-1. 启动 fcc，右键菜单 →「设置」（快捷键 F9）
-2. 切换到「扩展」标签页
-3. 点击「搜索github」按钮，在结果中找到 fcc-plugin-pdf 点击下载；
-   或在"下载指定URL"输入框粘贴本仓库地址后点击「下载」
-
-### 方式二：本地编译测试
-
-前置条件（Windows）：Visual Studio（含 C++ 工作负载）、CMake ≥ 3.16（tar / curl 系统自带）。
-
-1. 在本仓库目录运行 `build.bat`，产物输出到 `build\plugins\`：
-
-   | 文件 | 说明 |
-   |------|------|
-   | `fcc_pdf_plugin.dll` | 插件本体 |
-   | `pdfium.dll` | 渲染引擎运行时（须与插件同目录） |
-   | `LICENSE-pdfium.txt` | PDFium 许可证文本 |
-
-2. 启动 fcc，右键菜单 →「设置」→「扩展」标签页
-3. 点击「添加本地扩展」按钮，在弹出的目录选择框中选中本仓库的 `build\plugins` 目录
-   （fcc 会自动识别：目录根级含 `fcc_*.dll` 即注册为本地插件目录，不复制不移动文件）
-4. **重启 fcc**（插件在 fcc 启动时加载）。之后在 设置 →「扩展」→ 插件列表可见 fcc_pdf_plugin，直接打开 PDF 即可
-
-> 升级插件：重新运行 `build.bat` 覆盖产物后，重启 fcc 生效（插件不会热更新）。
-> 取消本地注册：设置 →「扩展」→ 插件列表对应行点击「取消」（仅移除注册，本地文件不动）。
-
-## 使用
-
-- **打开 PDF**：拖入 fcc 窗口、命令行传入，或在资源管理器中双击（需先关联）
-- **翻页**：打开多页 PDF 时，"切换图片"的操作（→ / ← 方向键、PageDown / PageUp、滚轮等）优先在文档内翻页；翻到末页/首页后再切换下一个/上一个文件。也可在 fcc 设置的键位页将 pdf_next_page / pdf_prev_page 绑定到任意按键
-- **页码角标**：窗口左下角显示"当前页 / 总页数"，界面语言跟随 fcc
-- **设为默认 PDF 查看器**：资源管理器中右键任意 .pdf 文件 →「打开方式」→ 选择 fcc → 勾选"始终使用此应用"
-
-## 常见问题
-
-**「打开方式」列表里没有 fcc？**
-插件在 fcc 启动加载时自动完成 .pdf 关联注册（仅写当前用户注册表，无需管理员）。请确认：① 插件已安装且在 设置 →「扩展」→ 插件列表中处于启用状态；② 完成添加/安装后已重启过 fcc。
-
-**资源管理器缩略图不显示 / 不刷新？**
-Explorer 有缩略图缓存，首次安装后可能不会立即更新。重启 explorer.exe（任务管理器结束进程后重新运行）或重启系统即可。
-
-**为什么翻页有时会切换到别的文件？**
-多页 PDF 翻到末页（或首页）后，继续操作会切换到目录中的下一个（上一个）文件——这是设计行为，方便连续浏览多份文档。
 
 ## 许可证 / License
 
 - **本插件**：Apache-2.0 开源，完整条款见 [LICENSE](./LICENSE)
-- **PDFium**：Apache-2.0（发布物随附 `LICENSE-pdfium.txt`，全量组件许可原文见 `3rd/pdfium/licenses/`）
+- [**PDFium**](https://github.com/chromium/pdfium)：Apache-2.0（发布物随附 `LICENSE-pdfium.txt`，全量组件许可原文见 `3rd/pdfium/licenses/`）
 
 ---
 ⚠️ 开发中 / Under development
