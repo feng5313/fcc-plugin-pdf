@@ -214,6 +214,134 @@ std::string encodePngRgba(const std::vector<uint8_t>& rgba, int w, int h) {
     return out;
 }
 
+// (#2966) 自写 PNG 解码(inflate 逐位镜像原 writeback decodeLayerPixels PNG
+// 分支): stored / fixed-Huffman 单 final 块(本插件 zlibStore/zlibDeflateFixed
+// 产物域); 每行 filter 字节必须 0(本插件编码恒 filter0)。
+bool decodePngRgba(const std::string& png, std::vector<uint8_t>& rgba, int& w, int& h) {
+    rgba.clear();
+    w = h = 0;
+    if (png.size() < 24 || memcmp(png.data(), "\x89PNG", 4)) return false;
+    w = (int)(((uint32_t)(uint8_t)png[16] << 24) | ((uint32_t)(uint8_t)png[17] << 16) |
+               ((uint32_t)(uint8_t)png[18] << 8) | (uint32_t)(uint8_t)png[19]);
+    h = (int)(((uint32_t)(uint8_t)png[20] << 24) | ((uint32_t)(uint8_t)png[21] << 16) |
+               ((uint32_t)(uint8_t)png[22] << 8) | (uint32_t)(uint8_t)png[23]);
+    if (w <= 0 || h <= 0) return false;
+    if ((uint8_t)png[24] != 8 || (uint8_t)png[25] != 6) return false;   // 8bit RGBA
+    std::string idat;
+    size_t o = 8;
+    while (o + 12 <= png.size()) {
+        uint32_t len = ((uint32_t)(uint8_t)png[o] << 24) | ((uint32_t)(uint8_t)png[o + 1] << 16) |
+                       ((uint32_t)(uint8_t)png[o + 2] << 8) | (uint32_t)(uint8_t)png[o + 3];   // 大端
+        if (o + 12 + (size_t)len > png.size()) break;
+        if (!memcmp(png.data() + o + 4, "IDAT", 4)) idat.append(png, o + 8, len);
+        o = o + 12 + len;
+    }
+    if (idat.size() < 6) return false;
+    std::vector<uint8_t> raw;
+    const size_t tail = 4;        // adler32 尾
+    {   // inflate: 本插件 PNG 用 zlibDeflateFixed(fixed-Huffman, 单 final 块;
+        // 空数据为 stored final 块), 兼容 stored 多块(zlibStore)
+        // deflate 位流 LSB-first(字节低位在前); Huffman 码 MSB-first(高有效位先到)
+        size_t bitpos = 16;   // 跳过 zlib 2 字节头(0x78 0x01)
+        const uint8_t* bd = (const uint8_t*)idat.data();
+        const size_t dataBits = (idat.size() - tail) * 8;
+        auto rb = [&](int n) -> uint32_t {   // 读 n 位(LSB-first)
+            uint32_t v = 0;
+            for (int i = 0; i < n; i++) {
+                if (bitpos >= dataBits) return 0xFFFFFFFF;
+                v |= (uint32_t)((bd[bitpos >> 3] >> (bitpos & 7)) & 1) << i;
+                bitpos++;
+            }
+            return v;
+        };
+        auto rcode = [&](int n) -> uint32_t {  // 读 n 位码(MSB-first 语义)
+            uint32_t v = 0;
+            for (int i = 0; i < n; i++) {
+                uint32_t b = rb(1);
+                if (b == 0xFFFFFFFF) return 0xFFFFFFFF;
+                v = (v << 1) | (b & 1);
+            }
+            return v;
+        };
+        // fixed len/dist 码表(RFC1951 3.2.5)
+        static const uint16_t lenBase[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
+                                             35,43,51,59,67,83,99,115,131,163,195,227,258};
+        static const uint8_t lenExtra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+        static const uint16_t distBase[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,
+                                              513,769,1025,1537,2049,3073,4097,6145,8193,12289,
+                                              16385,24577};
+        static const uint8_t distExtra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+        for (;;) {
+            uint32_t bfin = rb(1);
+            if (bfin == 0xFFFFFFFF) break;
+            uint32_t bt0 = rb(1), bt1 = rb(1);   // BTYPE 低位先
+            if (bt0 == 0xFFFFFFFF || bt1 == 0xFFFFFFFF) break;
+            uint32_t btype = bt0 | (bt1 << 1);
+            if (btype == 0) {   // stored: 跳到字节边界 + LEN/NLEN + 原始数据
+                bitpos = (bitpos + 7) & ~(size_t)7;
+                if ((bitpos >> 3) + 4 > idat.size() - tail) break;
+                size_t p = bitpos >> 3;
+                uint32_t len = (uint32_t)bd[p] | ((uint32_t)bd[p + 1] << 8);
+                uint32_t nlen = (uint32_t)bd[p + 2] | ((uint32_t)bd[p + 3] << 8);
+                p += 4;
+                if (nlen != (~len & 0xFFFF)) break;
+                if (p + len > idat.size() - tail) break;
+                raw.insert(raw.end(), bd + p, bd + p + len);
+                bitpos = (p + len) * 8;
+                if (bfin) break;
+                continue;
+            }
+            if (btype != 1) break;   // 仅 stored/fixed
+            for (;;) {   // fixed 符号循环
+                uint32_t v7 = rcode(7);
+                if (v7 == 0xFFFFFFFF) return false;
+                uint32_t sym;
+                if (v7 < 0x18) sym = 256 + v7;              // EOB(0) / 257-279
+                else if (v7 <= 0x63) {                       // 8bit: lit 0-143 / 280-287
+                    uint32_t b = rb(1);
+                    if (b == 0xFFFFFFFF) return false;
+                    uint32_t v8 = (v7 << 1) | (b & 1);
+                    sym = (v8 < 0xC0) ? (v8 - 0x30) : (280 + (v8 - 0xC0));
+                } else {                                     // 9bit: lit 144-255
+                    uint32_t lo = rb(2);
+                    if (lo == 0xFFFFFFFF) return false;
+                    sym = 144 + ((v7 << 2) | lo) - 0x190;
+                }
+                if (sym < 256) { raw.push_back((uint8_t)sym); continue; }
+                if (sym == 256) break;   // EOB
+                if (sym > 285) return false;
+                uint32_t li = sym - 257;
+                uint32_t len = lenBase[li];
+                if (lenExtra[li]) {
+                    uint32_t e = rb(lenExtra[li]);
+                    if (e == 0xFFFFFFFF) return false;
+                    len += e;
+                }
+                uint32_t dc = rcode(5);
+                if (dc == 0xFFFFFFFF || dc > 29) return false;
+                uint32_t dist = distBase[dc];
+                if (distExtra[dc]) {
+                    uint32_t e = rb(distExtra[dc]);
+                    if (e == 0xFFFFFFFF) return false;
+                    dist += e;
+                }
+                if (dist == 0 || dist > raw.size()) return false;
+                size_t s = raw.size() - dist;
+                for (uint32_t k = 0; k < len; k++) raw.push_back(raw[s + k]);
+            }
+            if (bfin) break;
+        }
+    }
+    if (raw.size() != (size_t)h * (1 + (size_t)w * 4)) return false;
+    rgba.resize((size_t)w * h * 4);
+    for (int y = 0; y < h; y++) {
+        const uint8_t* row = raw.data() + (size_t)y * (1 + (size_t)w * 4);
+        if (row[0] != 0) return false;
+        memcpy(rgba.data() + (size_t)y * w * 4, row + 1, (size_t)w * 4);
+    }
+    return true;
+}
+
 // STORED ZIP(字节级镜像主工程 writeZipFile)
 std::string buildZipStore(const std::vector<ZipEntry>& entries) {
     struct CdRec { const ZipEntry* e; uint32_t offset; };

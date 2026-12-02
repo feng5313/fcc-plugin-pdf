@@ -28,6 +28,40 @@ static bool hasAnchor(const std::vector<FccCurve>& cs, double x, double y, doubl
     return false;
 }
 
+// (#2967 z序断言) 带对象锚的层必须 fcc_objidx 单值且严格升序(=顶层 objIndex 升序)
+static bool stackOrderedByObjIdx(const std::vector<FccLayer>& layers, int page) {
+    int prev = -1;
+    for (const auto& l : layers) {
+        if (page >= 0 && l.page != page) continue;
+        if (l.objIdx.empty()) continue;
+        if (l.objIdx.size() != 1 || l.objIdx[0] <= prev) return false;
+        prev = l.objIdx[0];
+    }
+    return true;
+}
+static bool stackOrderedByObjIdx(const std::vector<FccLayerIn>& layers, int page) {
+    int prev = -1;
+    for (const auto& l : layers) {
+        if (page >= 0 && l.page != page) continue;
+        if (l.objIdx.empty()) continue;
+        if (l.objIdx.size() != 1 || l.objIdx[0] <= prev) return false;
+        prev = l.objIdx[0];
+    }
+    return true;
+}
+
+// (#2967) 逐对象层公共断言: curve/text 层单对象锚 + 层栈 objIndex 升序
+static void checkPerObjectLayers(const std::vector<FccLayer>& layers, int page,
+                                 const char* tag) {
+    bool anchorsOk = true;
+    for (const auto& l : layers) {
+        if (l.page != page) continue;
+        if ((l.type == "curve" || l.type == "text") && l.objIdx.size() != 1) anchorsOk = false;
+    }
+    CHECK(anchorsOk, "逐对象层单对象锚 fcc_objidx");
+    CHECK(stackOrderedByObjIdx(layers, page), tag);
+}
+
 int main() {
     printf("=== pdf_vector_extract 单测 ===\n");
     std::string pdf = "test_vector.pdf";
@@ -50,41 +84,50 @@ int main() {
 
     // 画布: 400x300pt @96dpi → 533x400px
     CHECK(proj.canvasW == 533 && proj.canvasH == 400, "canvas 533x400");
-    // (#2944 z序/#2947 文本层) 3 层: [底层矢量][PDF背景][文本] — fixture 文本在
-    // 顶层(内容流末尾), 其前全部矢量=under 槽; over 槽空 → bg 后插文本层
-    CHECK(proj.layers.size() == 3, "under-vector + transparent bg + text (#2947)");
-    CHECK(proj.layers[0].type == "curve" && proj.layers[0].name == "P1 底层矢量",
-          "under vector layer");
-    CHECK(proj.layers[0].vectorMode, "under layer vector mode");
+    // (#2967 逐对象分层) 层栈(底→顶) = [残底 "P1 PDF 背景"] + 每可提取对象一层
+    // (矢量→"P1 矢量<i>" / TEXT→"P1 文本<i>", i=objIndex+1); 聚合"底层矢量/矢量"已废除
+    CHECK(proj.layers[0].type == "normal" && !proj.layers[0].image &&
+          proj.layers[0].name == "P1 PDF 背景", "#2967 残底槽层位于层栈最底");
+    size_t nCurve = 0, nText = 0;
     const FccLayer* bgL = nullptr; const FccLayer* txL = nullptr;
     for (const auto& l : proj.layers) {
-        if (l.type == "normal" && !l.image) bgL = &l;
-        else if (l.type == "text") txL = &l;
+        if (l.type == "curve") nCurve++;
+        else if (l.type == "text") { nText++; if (!txL) txL = &l; }
+        else if (!l.image) bgL = &l;
     }
+    CHECK(nCurve >= 2, "#2967 每矢量对象独立 curve 层(聚合单层已废除)");
+    CHECK(nText >= 1, "#2967 每 TEXT 对象独立文本层(#2947)");
+    checkPerObjectLayers(proj.layers, 0, "#2967 z序断言: 层栈顺序=objIndex升序");
     CHECK(bgL && bgL->name == "P1 PDF 背景", "transparent bg layer");
     CHECK(bgL && bgL->rgba.size() == (size_t)533 * 400 * 4, "bg rgba size");
     CHECK(txL && !txL->textboxes.empty() && txL->page == 0, "text layer present (#2947)");
+    CHECK(txL && txL->objIdx.size() == 1, "#2967 文本层单对象锚");
     // (#2944) 页归宿标注 + 命名含页 id 前缀
-    CHECK(proj.layers[0].page == 0 && proj.layers[1].page == 0, "layers carry page=0");
+    bool pageOk = true, nameOk = true;
+    for (const auto& l : proj.layers) {
+        if (l.page != 0) pageOk = false;
+        if (l.name.compare(0, 3, "P1 ") != 0) nameOk = false;
+    }
+    CHECK(pageOk, "layers carry page=0");
+    CHECK(nameOk, "every layer name carries P1 prefix");
 
     // 计数(弹性: PDFium 对象划分可能合并相邻同状态路径)
     // (#2951 同源架构) 背景=完整整页渲染, 不删对象 → pathsRemoved 恒 0
     CHECK(stats.pathsExtracted >= 7, "paths extracted >= 7");
     CHECK(stats.pathsRemoved == 0, "background render strips nothing (#2951 same-source)");
     CHECK(stats.formObjects >= 1, "form recursed");
-    // (#2947文本层) TEXT 对象不再计入 ignored, 独立成文本层
-    size_t textLayers = 0;
+    size_t textLayers = nText;   // (#2947) TEXT 对象不再计入 ignored, 独立成文本层
+    // (#2967) 曲线按对象分散在各 curve 层 → 汇总供坐标/样式抽样
+    std::vector<FccCurve> curves;
     for (const auto& l : proj.layers)
-        if (l.type == "text" && !l.textboxes.empty()) textLayers++;
-    CHECK(textLayers >= 1, "text extracted to own layers (#2947)");
-    // (#2944 z序) 填充+描边曲线合入同一 under 层(按对象 z 序交错)
-    const auto& curves = proj.layers[0].curves;
+        if (l.type == "curve") curves.insert(curves.end(), l.curves.begin(), l.curves.end());
     size_t fillN = 0, strokeN = 0;
     for (const auto& c : curves) (c.fill ? fillN : strokeN)++;
     CHECK(fillN >= 4, "fill curves >= 4");
     CHECK(strokeN >= 5, "stroke curves >= 5");
     CHECK(stats.rects >= 4, "rects detected >= 4");
-    printf("  [info] under 曲线: fill=%zu stroke=%zu (共%zu)\n", fillN, strokeN, curves.size());
+    printf("  [info] #2967 curve层=%zu text层=%zu 曲线: fill=%zu stroke=%zu (共%zu)\n",
+           nCurve, nText, fillN, strokeN, curves.size());
 
     // ---- 坐标抽样(归一化, y 翻转; 填充+描边合并在 under 层) ----
     // 红填充矩形 (50,50)-(130,110) → (0.125, 0.8333)-(0.325, 0.6333)
@@ -140,16 +183,26 @@ int main() {
     FccProjectIn in;
     CHECK(loadFccProjectCurves(fccPath, in), "reload project");
     CHECK(in.canvasW == 533 && in.canvasH == 400, "reload canvas");
-    CHECK(in.layers.size() == 3, "reload 3 layers (under/bg/text #2947)");
-    const FccLayerIn* rcurve = nullptr; const FccLayerIn* rtext = nullptr;
+    // (#2967) 逐对象层落盘→重读往返: 层数/单对象锚/曲线总数/objIndex 升序全一致
+    size_t inCurveLayers = 0, inCurveTotal = 0;
+    const FccLayerIn* rtext = nullptr;
+    bool modeOk = true;
     for (const auto& l : in.layers) {
-        if (l.type == "curve") rcurve = &l;
+        if (l.type == "curve") { inCurveLayers++; inCurveTotal += l.curves.size(); if (!l.vectorMode) modeOk = false; }
         else if (l.type == "text") rtext = &l;
     }
-    if (rcurve) {
-        CHECK(rcurve->curves.size() == curves.size(), "reload under curves count");
-        CHECK(hasAnchor(rcurve->curves, 60.0 / 400.0, 1.0 - 230.0 / 300.0), "reload form line anchor");
-        CHECK(rcurve->vectorMode, "reload vector mode");
+    CHECK(in.layers.size() == proj.layers.size(), "#2967 reload 层数一致(逐对象)");
+    CHECK(inCurveLayers == nCurve && inCurveTotal == curves.size(),
+          "#2967 reload 逐对象曲线总数一致");
+    CHECK(modeOk, "reload vector mode");
+    CHECK(stackOrderedByObjIdx(in.layers, 0), "#2967 z序断言: reload 层栈=objIndex升序(锚往返)");
+    {   // (#2967) 逐对象锚往返: curve/text 层 objIdx 序列两侧一致
+        std::vector<int> a, b;
+        for (const auto& l : proj.layers) if (l.type == "curve" || l.type == "text")
+            for (int v : l.objIdx) a.push_back(v);
+        for (const auto& l : in.layers) if (l.type == "curve" || l.type == "text")
+            for (int v : l.objIdx) b.push_back(v);
+        CHECK(a == b && !a.empty(), "#2967 fcc_objidx 逐对象锚往返一致");
     }
     CHECK(rtext && !rtext->textboxes.empty(), "reload text layer content (#2947)");
     // metadata(键名 fcc_edit_source — 宿主写回钩子识别键)

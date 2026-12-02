@@ -6,10 +6,12 @@
 #define NOMINMAX   // fpdfview 头链引入 windows.h: 屏蔽 min/max 宏污染 std::max
 #include "../src/pdf_edit_bridge.h"
 #include "../src/pdf_vector_extract.h"
+#include "../src/pdf_vec_internal.h"   // (#2967) objExtractable/objIsImage: 每对象一层权威断言
 #include "../src/pdf_fcc_format.h"
 #include "../3rd/pdfium/include/fpdf_edit.h"   // (#2947) 页对象类型计数(TEXT 保留断言)
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <fstream>
 #include <set>
 #include <string>
@@ -29,6 +31,33 @@ static int g_fail = 0, g_pass = 0;
 static bool nameMatchesPage(const std::string& name, int page) {
     std::string pfx = "P" + std::to_string(page + 1) + " ";
     return page >= 0 && name.compare(0, pfx.size(), pfx) == 0;
+}
+
+// (#2967 z序断言) 逐对象分层: 页内带对象锚的层必须 fcc_objidx **单值**且严格升序
+// (= 顶层 objIndex 升序, 层栈底→顶与 PDF z 同源); 无锚层(残底/用户新建)不参与。
+static bool stackOrderedByObjIdx(const std::vector<pdffcc::FccLayerIn>& layers, int page) {
+    int prev = -1;
+    for (const auto& l : layers) {
+        if (page >= 0 && l.page != page) continue;
+        if (l.objIdx.empty()) continue;
+        if (l.objIdx.size() != 1) return false;
+        if (l.objIdx[0] <= prev) return false;
+        prev = l.objIdx[0];
+    }
+    return true;
+}
+
+// 同断言(工程对象侧; 写回重提取产物为 FccLayer)
+static bool stackOrderedByObjIdx(const std::vector<pdffcc::FccLayer>& layers, int page) {
+    int prev = -1;
+    for (const auto& l : layers) {
+        if (page >= 0 && l.page != page) continue;
+        if (l.objIdx.empty()) continue;
+        if (l.objIdx.size() != 1) return false;
+        if (l.objIdx[0] <= prev) return false;
+        prev = l.objIdx[0];
+    }
+    return true;
 }
 
 // 读文件字节(UTF-8 路径转宽, 失败返回空)
@@ -90,23 +119,64 @@ int main() {
         CHECK(std::filesystem::exists(proj), "project file exists");
         FccProjectIn in;
         CHECK(pdffcc::loadFccProjectCurves(proj, in), "reload project");
-        // (#2944 z序/#2947 文本层) entry 页: [底层矢量(填充+描边混合)][PDF背景(透明)][文本层...]
-        size_t nCurve = 0, nBg = 0, nText = 0;
-        int curveIdx = -1;
-        bool bgNamed = false;
+        // (#2967 逐对象分层) entry 页: [残底 "P1 PDF 背景"(最底)] + 顶层对象按
+        // objIndex 升序每对象一层(矢量→curve / TEXT→text / IMAGE→normal)。
+        size_t nCurve = 0, nBg = 0, nText = 0, nImg = 0;
+        bool bgNamed = false, bgBottom = false;
         for (size_t i = 0; i < in.layers.size(); i++) {
             const auto& l = in.layers[i];
-            if (l.type == "curve") { nCurve++; if (curveIdx < 0) curveIdx = (int)i; }
+            if (l.type == "curve") nCurve++;
             else if (l.type == "text") nText++;
-            else if (!l.image) { nBg++; if (l.name == "P1 PDF 背景") bgNamed = true; }
+            else if (l.image) nImg++;
+            else { nBg++; if (l.name == "P1 PDF 背景") { bgNamed = true; bgBottom = (i == 0); } }
         }
-        CHECK(nCurve == 1 && nBg == 1 && nText >= 1,
-              "under-vector + transparent bg + text layers (#2947)");
+        CHECK(nBg == 1 && bgNamed && bgBottom, "#2967 残底槽层唯一且位于页组最底");
+        CHECK(nText >= 1 && nCurve >= 2, "#2967 逐对象 curve/text 层(聚合单层已废除)");
+        CHECK(stackOrderedByObjIdx(in.layers, 0), "#2967 z序断言: 层栈顺序=objIndex升序");
+        // 每对象一层权威断言(PDFium 顶层对象枚举与提取同源): 可提取矢量对象数=curve 层数,
+        // TEXT 对象数=text 层数, IMAGE 对象数=image 层数
+        int extObjs = 0, topTextObjs = 0, topImgObjs = 0;
+        {
+            FPDF_DOCUMENT d = FPDF_LoadDocument(pdf.c_str(), nullptr);
+            FPDF_PAGE pg = d ? FPDF_LoadPage(d, 0) : nullptr;
+            if (pg)
+                for (int i = 0; i < FPDFPage_CountObjects(pg); i++) {
+                    FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+                    if (!o) continue;
+                    if (pdfvec::objIsImage(o)) topImgObjs++;
+                    else if (FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_TEXT) topTextObjs++;
+                    else if (pdfvec::objExtractable(o)) extObjs++;
+                }
+            if (pg) FPDF_ClosePage(pg);
+            if (d) FPDF_CloseDocument(d);
+        }
+        CHECK((int)nCurve == extObjs && (int)nImg == topImgObjs,
+              "#2967 每可提取对象一个层(矢量/图像)");
+        CHECK((int)nText == topTextObjs, "#2967 每个 TEXT 对象一个文本层");
+         printf("  [info] #2967 p1: obj(ext=%d text=%d img=%d) layers(curve=%zu text=%zu img=%zu bg=%zu)\n",
+               extObjs, topTextObjs, topImgObjs, nCurve, nText, nImg, nBg);
         size_t fillN = 0, strokeN = 0;
-        if (curveIdx >= 0) {
-            for (const auto& c : in.layers[curveIdx].curves) (c.fill ? fillN : strokeN)++;
-            CHECK(in.layers[curveIdx].name == "P1 底层矢量", "under layer name");
+        // (#2966 颜色链路结论) 落盘工程 reload 后 fill 曲线仍携带真实填充色
+        // (白底矩形=255,255,255,255 / 红矩形=255,0,0,255; 样式缺色或 alpha=0
+        // = 宿主"白色标题空心轮廓"的第一嫌疑, 此处直接排除插件侧数据问题)
+        bool hasWhiteFill = false, hasRedFill = false, allOpaque = true, tokCarried = true;
+        for (const auto& l : in.layers) {
+            if (l.type != "curve") continue;
+            for (const auto& c : l.curves) {
+                (c.fill ? fillN : strokeN)++;
+                if (!c.fill) continue;
+                if (c.c1[0] == 255 && c.c1[1] == 255 && c.c1[2] == 255 && c.c1[3] == 255)
+                    hasWhiteFill = true;
+                if (c.c1[0] == 255 && c.c1[1] == 0 && c.c1[2] == 0 && c.c1[3] == 255)
+                    hasRedFill = true;
+                if (c.c1[3] != 255 || c.c2[3] != 255 || c.line[3] != 255) allOpaque = false;
+                if (!c.styleTok) tokCarried = false;
+            }
         }
+        CHECK(hasWhiteFill, "#2966 白色填充曲线颜色真实(白 255³)");
+        CHECK(hasRedFill, "#2966 红色填充曲线颜色真实(255,0,0)");
+        CHECK(allOpaque, "#2966 fill 曲线 c1/c2/line alpha 全 255");
+        CHECK(tokCarried, "#2966 fill 曲线 S token 携带样式(宿主 token 优先解析)");
         CHECK(bgNamed, "bg layer name");
         CHECK(fillN == 4, "fill curves");
         CHECK(strokeN == 5, "stroke curves");
@@ -409,6 +479,239 @@ int main() {
         }
     }
 
+    // ---- (#2966) #bs<N>:<keepCsv> 分层stratum渲染(透明底像素层) ----
+    {
+        auto pdfS = (tmp / "bridge_stratum.pdf").string();
+        std::filesystem::copy_file("test_image.pdf", pdfS, ec);
+        if (ec) { printf("[SKIP] test_image.pdf 缺失\n"); }
+        else {
+            pdfvec::ensurePdfiumInit();
+            setCurrentPage(0);
+            // 主工程: 画布基准(全部 stratum 铺到该画布, 与 #pgN 同口径)
+            const char* pj = makeEditProject(pdfS.c_str());
+            CHECK(pj && *pj, "#2966 stratum main project");
+            std::string projS = pj ? std::string(pj) : "";
+            FccProjectIn inS;
+            if (!projS.empty()) CHECK(pdffcc::loadFccProjectCurves(projS, inS), "#2966 main reload");
+            CHECK(inS.canvasW > 0 && inS.canvasH > 0, "#2966 canvas valid");
+
+            // p1 顶层对象序(FPDF 权威枚举, 与 #bgrm rmObjs/提取侧 objIndex 同源;
+            // gen_test_image.pdf 生成序: text(0) rect-path(1) img-RED(2) img-BLUE(3))
+            std::vector<int> textIdx;
+            int nObjs = 0;
+            {
+                FPDF_DOCUMENT d = FPDF_LoadDocument(pdfS.c_str(), nullptr);
+                FPDF_PAGE pg = d ? FPDF_LoadPage(d, 0) : nullptr;
+                if (pg) {
+                    nObjs = FPDFPage_CountObjects(pg);
+                    for (int i = 0; i < nObjs; i++) {
+                        FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+                        if (o && FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_TEXT) textIdx.push_back(i);
+                    }
+                }
+                if (pg) FPDF_ClosePage(pg);
+                if (d) FPDF_CloseDocument(d);
+            }
+            CHECK(nObjs == 4, "#2966 p1 top object count");
+            CHECK(textIdx.size() == 1 && textIdx[0] == 0, "#2966 p1 text object index");
+            // (#2967) 逐对象分层: 每顶层对象恰一个层(text/curve/normal 像素), 锚=objIdx
+            std::vector<int> layerObjs;
+            int anchoredObjLayers = 0;
+            for (const auto& l : inS.layers) {
+                if (l.type == "curve" || l.type == "text" || l.image) {   // 对象层必须带单锚
+                    anchoredObjLayers++;
+                    CHECK(l.objIdx.size() == 1, "#2967 每对象层单对象锚 fcc_objidx");
+                }
+                for (int oi : l.objIdx) layerObjs.push_back(oi);   // 残底无锚(合法)
+            }
+            std::sort(layerObjs.begin(), layerObjs.end());
+            CHECK(layerObjs == (std::vector<int>{0, 1, 2, 3}),
+                  "#2967 对象锚 == 全部顶层对象(text+path+images, 序号同源)");
+            CHECK(anchoredObjLayers == (int)layerObjs.size(),
+                  "#2967 对象层数 == 锚数(每对象恰一层, 无聚合)");
+            CHECK(stackOrderedByObjIdx(inS.layers, 0), "#2967 z序断言: 层栈顺序=objIndex升序");
+            {
+                bool perObjOk = true;
+                for (const auto& l : inS.layers) {
+                    if (l.objIdx.empty()) continue;   // 残底
+                    const int oi = l.objIdx[0];
+                    const char* want = oi == 0 ? "text" : (oi == 1 ? "curve" : "normal");
+                    const char* got = l.type == "text" ? "text"
+                                   : l.type == "curve" ? "curve" : "normal";
+                    if (std::string(want) != got) perObjOk = false;
+                    if (!l.image && l.type != "curve" && l.type != "text") perObjOk = false;
+                    std::string wantName = "P1 " + std::string(oi == 0 ? "文本" :
+                                                               oi == 1 ? "矢量" : "图像") +
+                        std::to_string(oi + 1);
+                    if (l.name != wantName) perObjOk = false;
+                }
+                CHECK(perObjOk, "#2967 层类型/名字与对象一一对应(P{n} 文本|矢量|图像<i>)");
+            }
+
+            // PNG 落盘产物解码(decodePngRgba 公共化; #bg/#bs 产物同域)
+            auto decodePng = [](const std::string& p, std::vector<uint8_t>& rgba,
+                                int& w, int& h) -> bool {
+                auto b = readBytesLocal(p);
+                if (b.empty()) return false;
+                std::string s(b.begin(), b.end());
+                return pdffcc::decodePngRgba(s, rgba, w, h);
+            };
+            // straight-alpha 复合白底(#bs 透明底 → 宿主铺白底后的等效画面)
+            auto overWhite = [](const std::vector<uint8_t>& a) {
+                std::vector<uint8_t> o(a.size());
+                for (size_t i = 0; i < a.size(); i += 4) {
+                    unsigned al = a[i + 3];
+                    o[i]     = (uint8_t)((a[i]     * al + 255u * (255u - al) + 127u) / 255u);
+                    o[i + 1] = (uint8_t)((a[i + 1] * al + 255u * (255u - al) + 127u) / 255u);
+                    o[i + 2] = (uint8_t)((a[i + 2] * al + 255u * (255u - al) + 127u) / 255u);
+                    o[i + 3] = 255;
+                }
+                return o;
+            };
+            // 逐像素 RGB 对照(容差内; 直方计数差值像素)
+            auto diffCount = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                                int tol) -> long {
+                if (a.size() != b.size() || a.empty()) return -1;
+                long bad = 0;
+                for (size_t i = 0; i < a.size(); i += 4)
+                    for (int k = 0; k < 3; k++)
+                        if (std::abs((int)a[i + k] - (int)b[i + k]) > tol) { bad++; break; }
+                return bad;
+            };
+
+            // 1) keep=单图像对象(2=RED): PNG 只含该图像, 其余 alpha=0
+            std::vector<uint8_t> rgbaK2;
+            int wK2 = 0, hK2 = 0;
+            {
+                const char* ps = makeEditProject((pdfS + "#bs0:2").c_str());
+                CHECK(ps && *ps, "#2966 #bs0:2 returns stratum PNG");
+                std::string sp = ps ? std::string(ps) : "";
+                CHECK(sp.find("_p0_bs") != std::string::npos &&
+                      sp.find(".png") != std::string::npos,
+                      "#2966 #bs 缓存名含 keep 集合签名");
+                if (!sp.empty()) {
+                    CHECK(decodePng(sp, rgbaK2, wK2, hK2), "#2966 stratum PNG decodable");
+                    CHECK(wK2 == inS.canvasW && hK2 == inS.canvasH,
+                          "#2966 stratum 画布 = 主工程画布(叠加不错位)");
+                }
+                if (!rgbaK2.empty()) {
+                    size_t transparent = 0, redPx = 0, bluePx = 0;
+                    for (size_t i = 0; i < rgbaK2.size(); i += 4) {
+                        if (rgbaK2[i + 3] == 0) { transparent++; continue; }
+                        if (rgbaK2[i] > 150 && rgbaK2[i + 1] < 80 &&
+                            rgbaK2[i + 2] < 80 && rgbaK2[i + 3] > 200) redPx++;
+                        if (rgbaK2[i] < 80 && rgbaK2[i + 1] < 80 &&
+                            rgbaK2[i + 2] > 150 && rgbaK2[i + 3] > 200) bluePx++;
+                    }
+                    CHECK(transparent * 16 > rgbaK2.size() * 3,   // 像素数=size/4; >75%
+                          "#2966 单图像层: 其余区域 alpha=0(>75% 透明)");
+                    CHECK(redPx > 1000, "#2966 单图像层: 含 RED 图像像素");
+                    CHECK(bluePx == 0, "#2966 单图像层: 不含 BLUE 图像像素");
+                    // 幂等: 二次调用命中缓存(不重渲染 → mtime 不变)
+                    std::error_code e1, e2;
+                    auto m1 = std::filesystem::last_write_time(sp, e1);
+                    const char* ps2 = makeEditProject((pdfS + "#bs0:2").c_str());
+                    auto m2 = std::filesystem::last_write_time(sp, e2);
+                    CHECK(ps2 && std::string(ps2) == sp, "#2966 #bs 缓存命中返同路径");
+                    CHECK(!e1 && !e2 && m1 == m2, "#2966 #bs 二次调用不重渲染");
+                    // keep 集合顺序无关签名("2,0"≈"0,2")
+                    const char* psr = makeEditProject((pdfS + "#bs0:2,2").c_str());
+                    CHECK(psr && std::string(psr) == sp,
+                          "#2966 keep 集合语义(重复/排序归一)");
+                }
+            }
+
+            // 2) keep=全部文本对象(0): 只含文字笔画, 无图像像素
+            {
+                const char* ps = makeEditProject((pdfS + "#bs0:0").c_str());
+                CHECK(ps && *ps, "#2966 #bs0:0 text-only stratum");
+                std::vector<uint8_t> rgba;
+                int w = 0, h = 0;
+                if (ps && decodePng(std::string(ps), rgba, w, h)) {
+                    size_t transparent = 0, darkPx = 0, colorPx = 0;
+                    for (size_t i = 0; i < rgba.size(); i += 4) {
+                        if (rgba[i + 3] == 0) { transparent++; continue; }
+                        if (rgba[i] < 120 && rgba[i + 1] < 120 &&
+                            rgba[i + 2] < 120 && rgba[i + 3] > 200) darkPx++;
+                        if ((rgba[i] > 150 || rgba[i + 2] > 150) &&
+                            std::abs((int)rgba[i] - (int)rgba[i + 2]) > 60) colorPx++;
+                    }
+                    CHECK(transparent * 400 > rgba.size() * 95,   // 像素数=size/4; >95%
+                          "#2966 文本层: 页面大部分透明(>95%)");
+                    CHECK(darkPx > 50, "#2966 文本层: 含文字笔画像素");
+                    CHECK(colorPx == 0, "#2966 文本层: 不含彩色图像像素");
+                }
+            }
+
+            // 3) keep=补集{0,1,3} 复合白底 == #bgrm0:2 残底(删除集=补集同画面)
+            {
+                const char* pbs = makeEditProject((pdfS + "#bs0:0,1,3").c_str());
+                const char* prm = makeEditProject((pdfS + "#bgrm0:2").c_str());
+                CHECK(pbs && prm && *pbs && *prm, "#2966 #bs补集/#bgrm 均产 PNG");
+                std::vector<uint8_t> bs, rm;
+                int w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+                bool okBs = pbs && decodePng(std::string(pbs), bs, w1, h1);
+                bool okRm = prm && decodePng(std::string(prm), rm, w2, h2);
+                CHECK(okBs && okRm, "#2966 补集/残底 PNG 可解码");
+                if (okBs && okRm) {
+                    CHECK(w1 == w2 && h1 == h2, "#2966 补集/残底同画布尺寸");
+                    auto flat = overWhite(bs);
+                    long bad = diffCount(flat, rm, 4);
+                    CHECK(bad == 0, "#2966 keep=补集画面 == #bgrm 残底(容差4)");
+                    if (bad != 0)
+                        printf("  [info] #bs补集 vs #bgrm 差异像素=%ld / %d\n",
+                               bad, w1 * h1);
+                }
+            }
+
+            // 4) keep=全部对象 复合白底 == #bg0 完整渲染(与看图一致)
+            {
+                const char* pbs = makeEditProject((pdfS + "#bs0:0,1,2,3").c_str());
+                const char* pbg = makeEditProject((pdfS + "#bg0").c_str());
+                CHECK(pbs && pbg && *pbs && *pbg, "#2966 #bs全对象/#bg 均产 PNG");
+                std::vector<uint8_t> bs, bg;
+                int w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+                bool okBs = pbs && decodePng(std::string(pbs), bs, w1, h1);
+                bool okBg = pbg && decodePng(std::string(pbg), bg, w2, h2);
+                CHECK(okBs && okBg, "#2966 全对象/整页 PNG 可解码");
+                if (okBs && okBg) {
+                    CHECK(w1 == w2 && h1 == h2, "#2966 全对象/整页同画布尺寸");
+                    auto flat = overWhite(bs);
+                    long bad = diffCount(flat, bg, 4);
+                    CHECK(bad == 0, "#2966 全对象叠加 == 整页渲染(与看图一致, 容差4)");
+                    if (bad != 0)
+                        printf("  [info] #bs全对象 vs #bg 差异像素=%ld / %d\n",
+                               bad, w1 * h1);
+                }
+            }
+
+            // 5) keep=空集("#bsN:")→ 全透明 PNG(#2955 宿主语义: 该层无未偏离对象)
+            {
+                const char* pe = makeEditProject((pdfS + "#bs0:").c_str());
+                CHECK(pe && *pe, "#2966 #bs0: 空集 → 全透明 PNG 路径");
+                std::vector<uint8_t> rgba;
+                int w = 0, h = 0;
+                if (pe && decodePng(std::string(pe), rgba, w, h)) {
+                    CHECK(w == inS.canvasW && h == inS.canvasH,
+                          "#2966 空集层画布 = 主工程画布");
+                    size_t nz = 0;
+                    for (size_t i = 0; i < rgba.size(); i++) if (rgba[i]) nz++;
+                    CHECK(nz == 0, "#2966 空集层全像素 RGBA=0(全透明)");
+                }
+            }
+
+            // 6) 失败/越界 → nullptr
+            CHECK(makeEditProject((pdfS + "#bs0:99").c_str()) == nullptr,
+                  "#2966 keep 序号越界 → null");
+            CHECK(makeEditProject((pdfS + "#bs7:0").c_str()) == nullptr,
+                  "#2966 页号越界 → null");
+            CHECK(makeEditProject((pdfS + "#bs0").c_str()) == nullptr,
+                  "#2966 无冒号形态 → null");
+            CHECK(makeEditProject((pdfS + "#bs0:1,").c_str()) == nullptr,
+                  "#2966 尾逗号空项 → null");
+        }
+    }
+
     // ---- saveBackToSource(objects 默认模式, 单页工程语义) ----
     if (!proj1.empty()) {
         FccProjectIn in;
@@ -422,6 +725,7 @@ int main() {
             wl.vectorMode = l.vectorMode; wl.visible = l.visible;
             wl.opacity = l.opacity; wl.curves = l.curves;
             wl.textboxes = l.textboxes;   // (#2947) 文本层内容随编辑保留
+            wl.objIdx = l.objIdx;         // (#2967) 对象锚随工程保留
             proj.layers.push_back(std::move(wl));
         }
         pdffcc::FccCurve mark;
@@ -429,26 +733,54 @@ int main() {
         mark.xs = {0.6f, 0.9f, 0.9f, 0.6f};
         mark.ys = {0.05f, 0.05f, 0.25f, 0.25f};
         mark.line[0] = 255; mark.line[1] = 0; mark.line[2] = 0;
-        int underIdx = -1;
-        for (size_t i = 0; i < proj.layers.size(); i++)
-            if (proj.layers[i].type == "curve") { underIdx = (int)i; break; }
-        CHECK(underIdx >= 0, "edited project under layer present");
-        if (underIdx >= 0)
-            proj.layers[underIdx].curves.push_back(mark);   // (#2944) 唯一曲线层=底层矢量
+        // (#2967) 只编辑 z 序最低的矢量层(白底矩形对象): 该对象删除重建(追加页末),
+        // 其余未编辑对象必须原地保留(z 完美) — 旧聚合层口径会整槽压顶
+        int editIdx = -1;
+        size_t beforeTotal = 0;
+        for (size_t i = 0; i < proj.layers.size(); i++) {
+            if (proj.layers[i].type != "curve") continue;
+            beforeTotal += proj.layers[i].curves.size();
+            if (editIdx < 0) editIdx = (int)i;
+        }
+        CHECK(editIdx >= 0, "edited project curve layer present");
+        if (editIdx >= 0) {
+            CHECK(proj.layers[editIdx].objIdx.size() == 1, "#2967 曲线层单对象锚");
+            proj.layers[editIdx].curves.push_back(mark);
+        }
         proj.metadataJson = in.metadataJson;
-        CHECK(pdffcc::saveFccProject(p1, proj), "save edited project");
+        // (#2966) p1 为静态缓冲指针, 中途 makeEditProject 调用(#bs 失败路径会置
+        // 空)已覆盖其内容 → 必须用首次立拷贝 proj1(与 84 行拷贝语义一致)
+        CHECK(pdffcc::saveFccProject(proj1, proj), "save edited project");
 
-        int rc = saveBackToSource(pdf.c_str(), p1);
+        int rc = saveBackToSource(pdf.c_str(), proj1.c_str());
         CHECK(rc == 1, "saveBackToSource objects mode");
-        // 重提取: (#2944 V5) 重建曲线渲染于保留内容之上 → 重提取层序=[bg][矢量]
+        // 重提取(#2967): 未编辑对象原地保留 + 被改对象追加重建(新建对象落末尾新流,
+        // 渲染于保留内容之上) → 曲线总数 = 编辑前 + 1; 被改层 objIndex = 页内最大
         pdfvec::ExtractOptions opt;
         opt.dpi = 96.0;
         pdffcc::FccProject re;
         pdfvec::ExtractStats st;
         CHECK(pdfvec::extractPdfPage(pdf, 0, re, opt, &st), "re-extract");
-        const pdffcc::FccLayer* cv = nullptr;
-        for (const auto& l : re.layers) if (l.type == "curve") { cv = &l; break; }
-        CHECK(cv && cv->curves.size() == 10, "rebuilt curves +mark after writeback");
+        size_t afterTotal = 0;
+        int topObj = -1, markObj = -1;
+        for (const auto& l : re.layers) {
+            if (l.type != "curve") continue;
+            afterTotal += l.curves.size();
+            if (!l.objIdx.empty()) topObj = std::max(topObj, l.objIdx[0]);
+            for (const auto& c : l.curves) {
+                if (!c.fill && c.isRect && c.xs.size() == 4 && c.line[0] == 255 &&
+                    c.line[1] == 0 && std::fabs(c.xs[0] - 0.6f) < 0.02f &&
+                    std::fabs(c.ys[0] - 0.05f) < 0.02f && !l.objIdx.empty()) {
+                    markObj = l.objIdx[0];
+                    break;
+                }
+            }
+        }
+        CHECK(afterTotal == beforeTotal + 1, "#2967 写回后曲线总数=编辑前+新增(未编辑对象零丢失)");
+        CHECK(stackOrderedByObjIdx(re.layers, 0), "#2967 z序断言: 写回重提取层栈=objIndex升序");
+        CHECK(markObj >= 0 && markObj == topObj, "#2967 被改对象追加重建为页最上层(其余原地保留)");
+        printf("  [info] #2967 writeback: curves %zu→%zu, mark objIndex=%d(top=%d)\n",
+               beforeTotal, afterTotal, markObj, topObj);
         // (#2947) 文本对象原样保留(直接数页内 TEXT 对象, 不再计 ignored)
         {
             FPDF_DOCUMENT d = FPDF_LoadDocument(pdf.c_str(), nullptr);

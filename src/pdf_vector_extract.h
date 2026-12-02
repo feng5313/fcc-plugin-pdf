@@ -38,11 +38,15 @@ struct ExtractOptions {
     bool includeBackground = true;  // 背景位图层(剥离矢量后渲染)
 };
 
-// PDF 页 → FccProject:
-//   层序(底→顶): [背景 normal 层] → 矢量填充 curve 层 → 矢量描边 curve 层
-//   坐标: PDF pt(左下原点 y↑) → 归一化 [0,1] y↓
-//   (#2944) 图层名自动含页 id 前缀 "P{n+1} "(如 "P3 矢量填充"), page=0-based 页号
-//   metadata: {"fcc_edit_source","pdf_page","pdf_dpi","pdf_canvas_pt"} 写回闭环用
+// PDF 页 → FccProject。(#2967 逐对象分层, 根治聚合层 z 穿插) 层栈(底→顶)=
+// [残底 "P{n} PDF 背景"(整页同源渲染)] + 该页顶层对象按 objIndex 升序**每对象一层**:
+//   PATH/全 PATH FORM → curve 层 "P{n} 矢量<i>"(含该对象全部曲线, fcc_objidx=<i>)
+//   IMAGE XObject    → normal 像素层 "P{n} 图像<i>"(原生位图+摆放, fcc_objidx=<i>)
+//   顶层 TEXT        → text 层 "P{n} 文本<i>"(含该对象全部 run, fcc_objidx=<i>)
+//   i = objIndex+1(名字即 z 序); 不可提取对象(含杂 FORM/SHADING/提取失败 IMAGE)不产层,
+//   只留在残底。坐标: PDF pt(左下原点 y↑) → 归一化 [0,1] y↓; page=0-based 归宿属性。
+//   metadata: {"fcc_edit_source","pdf_page","pdf_dpi","pdf_canvas_pt_*","pdf_page_sigs",
+//   "pdf_obj_sigs","pdf_img_sigs"} 写回闭环用(pdf_obj_sigs=逐对象曲线 hash, objIndex 升序)
 // 失败返回 false(outProj 可能部分填充, 调用方应弃用)
 bool extractPdfPage(const std::string& pdfPath, int pageIndex,
                     pdffcc::FccProject& outProj,
@@ -80,7 +84,8 @@ bool extractPdfLazy(const std::string& pdfPath, int entryPage,
 
 // (#2960 懒加载) 增量提取指定页**全部图层对象**(不含背景位图; 背景由 #bgN 请求):
 // 画布基准 = canvasW/canvasH(工程画布; <=0 → 该页自身画布), 图像摆放按该基准换算
-// (与全页提取同口径 → 页签名与写回侧重算逐位一致)。层名带 "P{n+1} "前缀。
+// (与全页提取同口径 → 页签名与写回侧重算逐位一致)。层名带 "P{n+1} "前缀, 层栈按
+// objIndex 升序逐对象一层(#2967)。
 // outBase = 该页写回基线(由 bridge 并入主工程 sidecar)。
 // 该页无可提取对象 → 仍 true, layers 为空(合法空片段; 背景由 #bgN 出图)。
 bool extractPdfPageFragment(const std::string& pdfPath, int page,

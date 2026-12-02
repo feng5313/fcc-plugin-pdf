@@ -150,6 +150,11 @@ std::string sigToHex(uint64_t v);
 // ---------------------------------------------------------------- 底层编码
 // PNG(无压缩 zlib stored block, 8bit RGBA) — 主工程读取侧 stb 全支持
 std::string encodePngRgba(const std::vector<uint8_t>& rgba, int w, int h);
+// (#2966) 本插件自写 PNG 解码: IHDR 宽高 + IDAT 拼接 + inflate(stored/fixed
+// 单 final 块, 镜像 zlibStore/zlibDeflateFixed 产物域) + 每行 filter0 校验。
+// 兼容域外格式(动态 Huffman/隔行扫描等)不支持 → false。单测/写回共用。
+bool decodePngRgba(const std::string& png, std::vector<uint8_t>& rgba,
+                   int& w, int& h);
 // STORED ZIP(字节级镜像主工程 fcpWriteZipFile)
 struct ZipEntry { std::string name; std::string data; uint32_t crc = 0; };
 std::string buildZipStore(const std::vector<ZipEntry>& entries);

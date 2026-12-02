@@ -1,6 +1,7 @@
 // pdf_writeback.cpp — fcc→PDF 写回实现
-// objects 模式: 页签名跳过未编辑页 + captured 对象 z 序重建(底层矢量/未捕获
-//   对象/矢量 三槽) → GenerateContent → SaveAsCopy 临时文件 → 原子替换
+// objects 模式(#2967 逐对象分层): 页签名跳过未编辑页 + curve 层↔页侧对象 1:1 hash
+//   配对(未编辑原地保留 z 完美 / 已改·新建按层序追加重建) + 图像对象逐层配对重建 +
+//   文本对象按框判定 → GenerateContent → SaveAsCopy 临时文件 → 原子替换
 //   → 基线更新(.fcc metadata + sidecar) → 幂等
 // annot 模式: 内容不动 → R:→SQUARE/其余→INK 批注叠加
 #include "pdf_writeback.h"
@@ -432,16 +433,8 @@ static std::string setMetaStrKey(const std::string& json, const std::string& key
     return prefix + "\"" + key + "\":\"" + value + "\"}";
 }
 
-// under 槽判定: 层名剥 "P<n> " 页前缀后以 "底层矢量" 开头(bg 层之下的曲线层)
-static bool layerIsUnder(const FccLayerIn& l) {
-    std::string n = l.name;
-    if (n.size() >= 3 && n[0] == 'P') {
-        size_t d = 1;
-        while (d < n.size() && n[d] >= '0' && n[d] <= '9') d++;
-        if (d > 1 && d < n.size() && n[d] == ' ') n = n.substr(d + 1);
-    }
-    return n.rfind("底层矢量", 0) == 0;
-}
+// (#2967) 逐对象层配对依据: 层曲线量化 hash 与页侧对象 hash 同函数同基准 → 相等即
+// "该对象未编辑"(原对象原地保留, z 完美)。聚合 under/over 槽与"底层矢量"层名已废除。
 
 // ------------------------------------------------ (#2944图像层) 层像素解码
 // 优先宿主统一解码器(hostDecoder: avif/webp/png — 宿主重存工程后层条目为
@@ -476,124 +469,9 @@ static bool decodeLayerPixels(std::string& zipCache, const std::string& fccPath,
         }
     }
     if (ib.size() >= 24 && !memcmp(ib.data(), "\x89PNG", 4)) {
-        w = (int)(((uint32_t)(uint8_t)ib[16] << 24) | ((uint32_t)(uint8_t)ib[17] << 16) |
-                   ((uint32_t)(uint8_t)ib[18] << 8) | (uint32_t)(uint8_t)ib[19]);
-        h = (int)(((uint32_t)(uint8_t)ib[20] << 24) | ((uint32_t)(uint8_t)ib[21] << 16) |
-                   ((uint32_t)(uint8_t)ib[22] << 8) | (uint32_t)(uint8_t)ib[23]);
-        if (w <= 0 || h <= 0) return false;
-        std::string idat;
-        size_t o = 8;
-        while (o + 12 <= ib.size()) {
-            uint32_t len = ((uint32_t)(uint8_t)ib[o] << 24) | ((uint32_t)(uint8_t)ib[o + 1] << 16) |
-                           ((uint32_t)(uint8_t)ib[o + 2] << 8) | (uint32_t)(uint8_t)ib[o + 3];   // 大端
-            if (o + 12 + (size_t)len > ib.size()) break;
-            if (!memcmp(ib.data() + o + 4, "IDAT", 4)) idat.append(ib, o + 8, len);
-            o = o + 12 + len;
-        }
-        if (idat.size() < 6) return false;
-        std::vector<uint8_t> raw;
-        const size_t tail = 4;        // adler32 尾
-        {   // inflate: 本插件 PNG 用 zlibDeflateFixed(fixed-Huffman, 单 final 块;
-            // 空数据为 stored final 块), 兼容 stored 多块(zlibStore)
-            // deflate 位流 LSB-first(字节低位在前); Huffman 码 MSB-first(高有效位先到)
-            size_t bitpos = 16;   // 跳过 zlib 2 字节头(0x78 0x01)
-            const uint8_t* bd = (const uint8_t*)idat.data();
-            const size_t dataBits = (idat.size() - tail) * 8;
-            auto rb = [&](int n) -> uint32_t {   // 读 n 位(LSB-first)
-                uint32_t v = 0;
-                for (int i = 0; i < n; i++) {
-                    if (bitpos >= dataBits) return 0xFFFFFFFF;
-                    v |= (uint32_t)((bd[bitpos >> 3] >> (bitpos & 7)) & 1) << i;
-                    bitpos++;
-                }
-                return v;
-            };
-            auto rcode = [&](int n) -> uint32_t {  // 读 n 位码(MSB-first 语义)
-                uint32_t v = 0;
-                for (int i = 0; i < n; i++) {
-                    uint32_t b = rb(1);
-                    if (b == 0xFFFFFFFF) return 0xFFFFFFFF;
-                    v = (v << 1) | (b & 1);
-                }
-                return v;
-            };
-            // fixed len/dist 码表(RFC1951 3.2.5)
-            static const uint16_t lenBase[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
-                                                 35,43,51,59,67,83,99,115,131,163,195,227,258};
-            static const uint8_t lenExtra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
-            static const uint16_t distBase[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,
-                                                  513,769,1025,1537,2049,3073,4097,6145,8193,12289,
-                                                  16385,24577};
-            static const uint8_t distExtra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
-            for (;;) {
-                uint32_t bfin = rb(1);
-                if (bfin == 0xFFFFFFFF) break;
-                uint32_t bt0 = rb(1), bt1 = rb(1);   // BTYPE 低位先
-                if (bt0 == 0xFFFFFFFF || bt1 == 0xFFFFFFFF) break;
-                uint32_t btype = bt0 | (bt1 << 1);
-                if (btype == 0) {   // stored: 跳到字节边界 + LEN/NLEN + 原始数据
-                    bitpos = (bitpos + 7) & ~(size_t)7;
-                    if ((bitpos >> 3) + 4 > idat.size() - tail) break;
-                    size_t p = bitpos >> 3;
-                    uint32_t len = (uint32_t)bd[p] | ((uint32_t)bd[p + 1] << 8);
-                    uint32_t nlen = (uint32_t)bd[p + 2] | ((uint32_t)bd[p + 3] << 8);
-                    p += 4;
-                    if (nlen != (~len & 0xFFFF)) break;
-                    if (p + len > idat.size() - tail) break;
-                    raw.insert(raw.end(), bd + p, bd + p + len);
-                    bitpos = (p + len) * 8;
-                    if (bfin) break;
-                    continue;
-                }
-                if (btype != 1) break;   // 仅 stored/fixed
-                for (;;) {   // fixed 符号循环
-                    uint32_t v7 = rcode(7);
-                    if (v7 == 0xFFFFFFFF) return false;
-                    uint32_t sym;
-                    if (v7 < 0x18) sym = 256 + v7;              // EOB(0) / 257-279
-                    else if (v7 <= 0x63) {                       // 8bit: lit 0-143 / 280-287
-                        uint32_t b = rb(1);
-                        if (b == 0xFFFFFFFF) return false;
-                        uint32_t v8 = (v7 << 1) | (b & 1);
-                        sym = (v8 < 0xC0) ? (v8 - 0x30) : (280 + (v8 - 0xC0));
-                    } else {                                     // 9bit: lit 144-255
-                        uint32_t lo = rb(2);
-                        if (lo == 0xFFFFFFFF) return false;
-                        sym = 144 + ((v7 << 2) | lo) - 0x190;
-                    }
-                    if (sym < 256) { raw.push_back((uint8_t)sym); continue; }
-                    if (sym == 256) break;   // EOB
-                    if (sym > 285) return false;
-                    uint32_t li = sym - 257;
-                    uint32_t len = lenBase[li];
-                    if (lenExtra[li]) {
-                        uint32_t e = rb(lenExtra[li]);
-                        if (e == 0xFFFFFFFF) return false;
-                        len += e;
-                    }
-                    uint32_t dc = rcode(5);
-                    if (dc == 0xFFFFFFFF || dc > 29) return false;
-                    uint32_t dist = distBase[dc];
-                    if (distExtra[dc]) {
-                        uint32_t e = rb(distExtra[dc]);
-                        if (e == 0xFFFFFFFF) return false;
-                        dist += e;
-                    }
-                    if (dist == 0 || dist > raw.size()) return false;
-                    size_t s = raw.size() - dist;
-                    for (uint32_t k = 0; k < len; k++) raw.push_back(raw[s + k]);
-                }
-                if (bfin) break;
-            }
-        }
-        if (raw.size() != (size_t)h * (1 + (size_t)w * 4)) return false;
-        rgba.resize((size_t)w * h * 4);
-        for (int y = 0; y < h; y++) {
-            const uint8_t* row = raw.data() + (size_t)y * (1 + (size_t)w * 4);
-            if (row[0] != 0) return false;
-            memcpy(rgba.data() + (size_t)y * w * 4, row + 1, (size_t)w * 4);
-        }
-        return true;
+        // (#2966) 自写 PNG 解码提取为公共 pdffcc::decodePngRgba(单测共用,
+        // 行为逐位不变: inflate 兼容 stored/fixed 单 final 块 + 每行 filter0)
+        return pdffcc::decodePngRgba(ib, rgba, w, h);
     }
     return false;
 }
@@ -823,16 +701,17 @@ bool writebackFccToPdf(const std::string& fccPath,
                         }
                     }
                 } else {
-                    // ---- (#2944) objects 模式: 保真重建 ----
+                    // ---- (#2944/#2967) objects 模式: 保真重建(逐对象分层口径) ----
                     // pdfium 内容流机制(实测): 页对象钉死其来源流 — 解析对象重插
                     // 仍回原流重排, API 新建对象追加到末尾新流; 渲染序=流序。故:
                     //   · 未捕获对象(text/无层图像)=middle 永不删除 → 原 z 原样保留;
-                    //   · under 槽曲线未改(hash 相等) → 原对象原样保留(z 完美:
-                    //     白底矩形仍在文字下方 — 单趟重建必压顶=z 反转根因);
+                    //   · curve 层 ↔ 页侧对象 hash 1:1 配对且层可见 → 该对象未编辑,
+                    //     **原地保留**(z 完美: 白底矩形仍在文字下方 — 单趟重建必压顶
+                    //     =z 反转根因; 逐对象粒度使改动只影响被改的那一个对象);
                     //   · (#2944图像层) 未编辑图像对象(基线 hash 命中+摆放未变+像素
                     //     未改)原样保留; 已编辑/移动/隐藏 → 删原对象并用层像素重建;
-                    //   · 仅重建[已改 under 曲线][over 曲线][待重建图像]按层序插入
-                    //     (渲染于保留内容之上 — pdfium 新建对象追加流所限)。
+                    //   · 仅重建[已改/新建曲线层][待重建图像]按层序插入(渲染于保留
+                    //     内容之上 — pdfium 新建对象追加流所限)。
                     std::set<uint64_t> baseSet;
                     if (haveBaseline) {
                         auto bo = baseObjs.find(id);
@@ -861,14 +740,13 @@ bool writebackFccToPdf(const std::string& fccPath,
                     auto canvasToPagePx = [&](double v, int canvasDim, int pageDim) -> double {
                         return canvasDim > 0 ? v * (double)pageDim / (double)canvasDim : v;
                     };
-                    // 顶层对象全量分类(z 序): under 区=首个不可提取对象之前
+                    // 顶层对象全量分类(逐对象 hash 与提取侧同函数同基准 → 层配对依据)
                     struct ObjInfo {
                         FPDF_PAGEOBJECT obj;
-                        bool extractable, captured, underZone;
+                        bool extractable, captured;
                         uint64_t hash;
                     };
                     std::vector<ObjInfo> infos;
-                    std::vector<pdffcc::FccCurve> pageUnderCurves;   // under 区对象曲线(z 序串联)
                     // (#2944图像层) 页侧图像对象现状(hash 与提取侧同函数同画布基准);
                     // state: 0=未配对(不删) 1=配对保留 2=待删
                     struct ImgObjRec { FPDF_PAGEOBJECT obj; uint64_t hash; int state; };
@@ -900,14 +778,10 @@ bool writebackFccToPdf(const std::string& fccPath,
                                 pdfvec::extractObjCurves(obj, wPt, hPt, dpi, tmp, &dst);
                                 h = pdffcc::fccCurvesQuantHash(tmp);
                                 cap = legacyCapture || baseSet.count(h) != 0;
-                                if (!seenOther)
-                                    pageUnderCurves.insert(pageUnderCurves.end(),
-                                                           std::make_move_iterator(tmp.begin()),
-                                                           std::make_move_iterator(tmp.end()));
                             } else {
                                 seenOther = true;
                             }
-                            infos.push_back({obj, ext, cap, !seenOther && ext, h});
+                            infos.push_back({obj, ext, cap, h});
                         }
                     }
                     // (#2947文本层) 当前页文本对象 live runs(对象侧调用须在任何
@@ -923,22 +797,22 @@ bool writebackFccToPdf(const std::string& fccPath,
                             FPDFText_ClosePage(tp);
                         }
                     }
-                    // 组内曲线层分槽(层序底→顶保 z 序): "底层矢量"→under, 其余→over
-                    // 组内可见"底层矢量"曲线(under 槽未改判定用; 重建改走统一层序插入)
-                    std::vector<const std::vector<FccCurve>*> underCs;
+                    // ---- (#2967 逐对象分层) curve 层 ↔ 页侧对象 1:1 配对(多重集语义:
+                    // 同 hash 多对象按页序逐个配对) ----
+                    // 层 hash == 对象 hash → 该对象未编辑 → 原对象**原地保留**(z 完美);
+                    // 已改/新建层无配对 → 删除其让出的原对象, 按层序追加重建(pdfium
+                    // 新建对象落末尾新流 = 渲染于保留内容之上, 所限)。旧聚合工程(单层
+                    // 多对象)hash 不匹配任何单对象 → 全部删除重建(等价旧行为)。
+                    std::vector<const FccLayerIn*> pairOf(infos.size(), nullptr);
+                    std::set<const FccLayerIn*> layerPaired;
                     for (const auto* l : git->second) {
-                        if (!l->visible || l->type != "curve" || l->curves.empty()) continue;
-                        if (layerIsUnder(*l)) underCs.push_back(&l->curves);
+                        if (l->type != "curve") continue;
+                        uint64_t lh = pdffcc::fccCurvesQuantHash(l->curves);
+                        for (size_t k = 0; k < infos.size(); k++) {
+                            if (pairOf[k] || !infos[k].extractable || !infos[k].captured) continue;
+                            if (infos[k].hash == lh) { pairOf[k] = l; layerPaired.insert(l); break; }
+                        }
                     }
-                    // under 槽未改判定: 页侧 under 区曲线 hash == 工程侧 under 槽曲线 hash
-                    // (相等 → 原对象原样保留 = z 完美; 不等 → 已改, 删除重建[退化到
-                    // 保留内容之上 — pdfium 新建对象追加流所限])
-                    std::vector<pdffcc::FccCurve> fccUnderCurves;
-                    for (const auto* cs : underCs)
-                        fccUnderCurves.insert(fccUnderCurves.end(), cs->begin(), cs->end());
-                    bool underPreserve =
-                        pdffcc::fccCurvesQuantHash(pageUnderCurves) ==
-                        pdffcc::fccCurvesQuantHash(fccUnderCurves);
                     // ---- (#2944图像层) 配对/编辑判定/像素解码(删除前完成; 解码失败 →
                     // 原对象回退保留不删) ----
                     struct ImgJob {
@@ -1039,12 +913,15 @@ bool writebackFccToPdf(const std::string& fccPath,
                             }
                         }
                     }
-                    // ---- 删除(captured 曲线 + 判删图像) → 按层序(底→顶)统一重建 ----
+                    // ---- 删除(未配对 captured 曲线对象 + 判删图像) → 按层序重建 ----
                     bool rebuildOk = true;
-                    for (const auto& oi : infos) {
+                    for (size_t k = 0; k < infos.size(); k++) {
+                        const ObjInfo& oi = infos[k];
                         if (!oi.extractable) continue;                 // middle: 永不删除
-                        if (!oi.captured) continue;                    // kept: 原样保留
-                        if (underPreserve && oi.underZone) continue;   // under 未改: 保留
+                        if (!oi.captured) continue;                    // 未捕获: 原样保留
+                        // (#2967) 与可见层逐对象配对成功 = 未编辑 → 原地保留(z 完美);
+                        // 层被隐藏/删除或曲线被改 → 删原对象(可见层在重建段按层序重写)
+                        if (pairOf[k] && pairOf[k]->visible) continue;
                         if (!FPDFPage_RemoveObject(pg, oi.obj)) { rebuildOk = false; break; }
                         stats.pathsRemoved++;
                     }
@@ -1059,13 +936,14 @@ bool writebackFccToPdf(const std::string& fccPath,
                             FPDFPageObj_Destroy(obj);   // 失败销毁防泄漏(不落盘, 原子中止)
                             return false;
                         };
-                        // (#2944) 统一按层序(底→顶)插入: under 曲线(未保留时) → 图像
-                        // (重建计划内) → over 曲线; 重建内容间相对 z 序=工程层序
+                        // (#2967) 按层序(底→顶)重建**已改/新建**层(未编辑层的原对象已
+                        // 原地保留): 曲线 → 新路径对象; 图像(重建计划内) → 新图像对象。
+                        // 重建内容间相对 z 序 = 工程层序 = objIndex 升序。
                         for (const auto* l : git->second) {
                             if (!l->visible) continue;
                             if (l->type == "curve") {
                                 if (l->curves.empty()) continue;
-                                if (underPreserve && layerIsUnder(*l)) continue;   // 原对象保留
+                                if (layerPaired.count(l)) continue;   // 未编辑: 原对象保留
                                 for (const auto& c : l->curves) {
                                     FPDF_PAGEOBJECT obj = buildPathObject(c, wPt, hPt, dpi);
                                     if (!obj || !insertOne(obj)) { rebuildOk = false; break; }

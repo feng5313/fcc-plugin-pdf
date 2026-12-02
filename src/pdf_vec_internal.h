@@ -18,7 +18,7 @@ bool objIsImage(FPDF_PAGEOBJECT obj);
 
 // (#2944图像层) 页内图像对象提取产物: native 位图 RGBA + 页面摆放几何
 // (bbox 画布像素, y↓; 原矩阵 pt 空间备无损重嵌) + 基线 hash(像素⊕矩阵量化)。
-// z 槽 with under=首个不可提取对象(文字/含杂 FORM)之前(同矢量分槽语义)。
+// (#2967) z 序由 objIdx 决定(逐对象一层); under 仅剩诊断位(首个非矢量对象之前)。
 struct PageImage {
     std::vector<uint8_t> rgba;             // native bitmap RGBA
     int w = 0, h = 0;                      // native 像素尺寸
@@ -26,8 +26,8 @@ struct PageImage {
     double dispW = 0, dispH = 0;           // 显示尺寸(画布像素)
     double mat[6] = {1, 0, 0, 1, 0, 0};    // 原矩阵(PDF pt 空间)
     double rot = 0;                        // atan2(b,a) 度(仅显示近似用)
-    bool under = false;                    // z 槽(与曲线 under/over 同语义)
-    int objIdx = 0;                        // 页内原对象序(基线比对锚)
+    bool under = false;                    // 诊断位(不参与层序)
+    int objIdx = 0;                        // 页内原对象序(基线比对/层锚)
     uint64_t hash = 0;                     // 像素+矩阵量化联合 hash
 };
 
@@ -62,10 +62,24 @@ void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
 struct PageBg {
     int w = 0, h = 0;
     double wPt = 0, hPt = 0;
-    std::vector<uint8_t> rgba;    // 白底不透明 RGBA(与看图 decode 同源: PDF 透明区衬白底)
+    std::vector<uint8_t> rgba;    // RGBA(#bg: 白底不透明; #2966 stratum: 透明底, 未覆盖处 alpha=0)
 };
 bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
-                              double dpi, PageBg& out, bool removeAllText = false,
-                              const std::vector<int>* rmObjs = nullptr);
+                               double dpi, PageBg& out, bool removeAllText = false,
+                               const std::vector<int>* rmObjs = nullptr);
+
+// (#2966 分层stratum渲染): 私有 doc 载入(不触碰磁盘)。keepObjs=保留的顶层对象
+// 序集合(与提取侧 objIndex/#bgrm rmObjs 同源, 同一私有 doc 载入次序); 删除其余
+// **全部**顶层对象(任意类型) → FPDFPage_GenerateContent → 透明底 BGRA 渲染
+// (未覆盖像素 alpha=0; 宿主把逐对象 stratum 叠加 = 与看图一致的分层像素)。
+// 画布: canvasW/H>0 → 指定画布(RenderPageBitmap 拉伸铺满, 与曲线归一化坐标/
+// scaleImagePlacementToCanvas 摆放换算同口径); <=0 → 该页自身画布(kEditDpi)。
+// keepObjs 任一序号越界[0, 对象数) / 删除或内容重建失败 → false(不产半成品层);
+// keepObjs 空 = 删全部对象 → 全透明 PNG(合法, #2955 宿主"该层无未偏离对象")。
+// 渲染不带 FPDF_ANNOT: 注解非内容流顶层对象(#bg/#bgrm 残底含注解承载;
+// stratum 层叠加注解会重影)。
+bool renderPageStratum(const std::string& pdfPath, int pageIndex,
+                       const std::vector<int>& keepObjs, int canvasW, int canvasH,
+                       double dpi, PageBg& out);
 
 } // namespace pdfvec

@@ -9,6 +9,10 @@
 //                          bottom-up); 该页写回基线并入主工程 sidecar; 幂等缓存。
 //   "#thN[:maxDim]"     → 单页缩略图 PNG(.fcc_cache/<stem>_pN_th<maxDim>.png)。
 //   "#bg<N>"/"#bgnt<N>"/"#bgrm<N>:<csv>" → 惰性背景 PNG(#2952 语义不变)。
+//   "#bs<N>:<keepCsv>"  → (#2966) 分层stratum PNG: 只渲染该页顶层对象序∈csv
+//                          的对象到透明底画布(主工程画布基准)PNG(.fcc_cache/
+//                          <stem>_pN_bs<keep签名>.png); keepCsv 序号与 #bgrm
+//                          rmObjs/提取侧 objIndex 同源; 供宿主逐对象像素分层。
 // saveBackToSource: writebackFccToPdf(工程 metadata 定源/模式; 按图层 page 分发回各页)
 #include "pdf_edit_bridge.h"
 #include "pdf_vector_extract.h"
@@ -20,6 +24,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <algorithm>
 #include <filesystem>
 #ifdef _WIN32
 #include <windows.h>
@@ -40,7 +45,11 @@ int currentPage() {
 }
 
 // 静态结果缓冲(宿主立即拷贝; 锁保护串行调用)
-static char s_projectBuf[1024];
+// 每线程独立缓冲: 宿主对返回指针做 strdup 拷贝, 但拷贝发生在本函数返回(锁已
+// 释放)之后 — 静态共享缓冲会被并发调用的入口清空踩空(#2961: #bgN 与 #pgN
+// 并发时, 后来者入口置空 → 前者宿主 strdup 到空串=返回"非null但空" → 收割
+// 判失败)。thread_local 使各线程读写各自缓冲, 消除窗口。
+static thread_local char s_projectBuf[1024];
 
 // (#15007) 编辑画布 DPI 与看图渲染 kDecodeDpi(150) 统一: 画布像素=看图位图分辨率
 static constexpr double kEditDpi = 150.0;
@@ -107,7 +116,7 @@ static std::filesystem::file_time_type mtimeOf(const std::filesystem::path& p) {
     return ec ? std::filesystem::file_time_type{} : t;
 }
 
-// 已知后缀形态: bg* | pg<数字> | th<数字>[:<数字>] | p<数字> | <数字>
+// 已知后缀形态: bg* | pg<数字> | th<数字>[:<数字>] | bs<数字>[:<csv>] | p<数字> | <数字>
 static bool isSuffixToken(const std::string& t) {
     if (t.empty()) return false;
     if (t.rfind("bg", 0) == 0) return true;
@@ -121,6 +130,27 @@ static bool isSuffixToken(const std::string& t) {
                colon + 1 < t.size() &&
                t.find_first_not_of("0123456789", colon + 1) == std::string::npos;
     }
+    if (t.rfind("bs", 0) == 0) {   // (#2966) bs<页号>[:<keepCsv>] — csv 纯数字项
+        auto digits = [&](size_t from, size_t to) -> bool {   // [from,to) 非空全数字
+            if (from >= to || to > t.size()) return false;
+            for (size_t i = from; i < to; i++)
+                if (t[i] < '0' || t[i] > '9') return false;
+            return true;
+        };
+        size_t colon = t.find(':', 2);
+        size_t numEnd = (colon == std::string::npos) ? t.size() : colon;
+        if (!digits(2, numEnd)) return false;
+        if (colon == std::string::npos) return true;   // 无csv(#bsN): 分派中明确拒绝
+        size_t q = colon + 1;
+        if (q >= t.size()) return true;   // "bsN:" 空集合法(#2955 宿主语义: 全透明层)
+        for (;;) {   // 逐项校验(空项/",,"/尾逗号/非数字 → false)
+            size_t comma = t.find(',', q);
+            size_t end = (comma == std::string::npos) ? t.size() : comma;
+            if (!digits(q, end)) return false;
+            if (comma == std::string::npos) return true;
+            q = comma + 1;
+        }
+    }
     size_t i = (t[0] == 'p') ? 1 : 0;
     return i < t.size() && t.find_first_not_of("0123456789", i) == std::string::npos;
 }
@@ -130,6 +160,66 @@ static std::string jsonPath(const std::string& p) {
     std::string s = p;
     for (auto& c : s) if (c == '\\') c = '/';
     return s;
+}
+
+// (#2966) "#bs<N>:<keepCsv>": 分层stratum渲染 — 只渲染该页顶层对象序∈keepCsv
+// 的对象到**透明底**画布尺寸 PNG(其余对象全删), 供宿主把页面拆成与内部对象
+// 一一对应的像素层(stratum 叠加 = 与看图一致)。keepCsv 空("#bsN:")=全透明层
+// (#2955 宿主语义: 该层无未偏离对象)。画布基准 = 主工程画布(与 #pgN 同口径;
+// 无主工程 → 0 = 该页自身画布兜底)。缓存名含 keep 集合签名(排序去重后
+// FNV-1a, 集合语义 "1,3"与"3,1"同缓存); 幂等同 #bg(产物 ≥ 源 mtime)。
+static const char* serveStratum(const std::string& realPath, int page,
+                                const std::vector<int>& keep) {
+    if (realPath.empty() || page < 0) return nullptr;   // keep 空集=全透明层(合法)
+    std::filesystem::path src(realPath);
+    bool okDir = false;
+    auto cache = cacheDirFor(src, &okDir);
+    if (!okDir) return nullptr;
+    // keep 签名: 排序去重后哈希(_rm 同口径 FNV; 顺序无关; 空集=基础常量哈希)
+    std::vector<int> sk(keep);
+    std::sort(sk.begin(), sk.end());
+    sk.erase(std::unique(sk.begin(), sk.end()), sk.end());
+    uint64_t h = 14695986419422450485ULL;
+    for (int v : sk) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
+    char tag[32];
+    snprintf(tag, sizeof tag, "_bs%llx.png", (unsigned long long)h);
+    auto out = cache / (src.stem().string() + "_p" + std::to_string(page) + tag);
+    // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中, 不重渲染)
+    if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src)) {
+        fprintf(stderr, "[pdf-bridge] #bs%d 命中缓存: %s\n", page, out.string().c_str());
+        return setBuf(out.string());
+    }
+    // 画布基准 = 主工程画布(宿主逐层铺同一画布, 尺寸不一致会错位; 与 #pgN 兜底
+    // 一致: 主工程未建 → 0 = renderPageStratum 内取该页自身画布)
+    int canvasW = 0, canvasH = 0;
+    {
+        auto projMain = mainProjectPathFor(src);
+        pdffcc::FccProjectIn in;
+        if (!projMain.empty() && pdffcc::loadFccProjectCurves(projMain.string(), in)) {
+            canvasW = in.canvasW;
+            canvasH = in.canvasH;
+        }
+    }
+    pdfvec::PageBg st;
+    if (!pdfvec::renderPageStratum(realPath, page, sk, canvasW, canvasH, kEditDpi, st)) {
+        fprintf(stderr, "[pdf-bridge] #bs%d stratum渲染失败: %s keep=%d\n",
+                page, realPath.c_str(), (int)sk.size());
+        return nullptr;
+    }
+    std::string png = pdffcc::encodePngRgba(st.rgba, st.w, st.h);
+    if (png.empty()) {
+        fprintf(stderr, "[pdf-bridge] #bs PNG编码空: p%d %dx%d rgba=%zu\n",
+                page, st.w, st.h, st.rgba.size());
+        return nullptr;
+    }
+    if (!writeFileLocal(out, png)) {
+        fprintf(stderr, "[pdf-bridge] #bs 落盘失败: %s (%zu bytes)\n",
+                out.string().c_str(), png.size());
+        return nullptr;
+    }
+    fprintf(stderr, "[pdf-bridge] #bs%d stratum: %s (%dx%d keep=%d)\n",
+            page, out.string().c_str(), st.w, st.h, (int)sk.size());
+    return setBuf(out.string());
 }
 
 // (#2960) "#pgN": 增量提取该页图层对象 → 片段 .fcc(画布=主工程画布),
@@ -289,7 +379,11 @@ const char* makeEditProject(const char* sourcePath) {
         }
         auto hashPos2 = real.find("#p");       // 混合后缀防御剥离
         if (hashPos2 != std::string::npos) real.resize(hashPos2);
-        if (bgPage < 0 || real.empty()) return nullptr;
+        if (bgPage < 0 || real.empty()) {
+            fprintf(stderr, "[pdf-bridge] #bg 拒绝: token=%s real=%s p%d\n",
+                    token.c_str(), real.c_str(), bgPage);
+            return nullptr;
+        }
         pdfvec::PageBg bg;
         if (!pdfvec::renderPageBackgroundOnly(real, bgPage, kEditDpi, bg, removeAllText,
                                               rmMode ? &rmObjs : nullptr)) {
@@ -298,13 +392,24 @@ const char* makeEditProject(const char* sourcePath) {
             return nullptr;
         }
         std::string png = pdffcc::encodePngRgba(bg.rgba, bg.w, bg.h);
-        if (png.empty()) return nullptr;
+        if (png.empty()) {
+            fprintf(stderr, "[pdf-bridge] #bg PNG编码空: p%d %dx%d rgba=%zu\n",
+                    bgPage, bg.w, bg.h, bg.rgba.size());
+            return nullptr;
+        }
         std::filesystem::path src(real);
         bool okDir = false;
         auto cache = cacheDirFor(src, &okDir);
-        if (!okDir) return nullptr;
+        if (!okDir) {
+            fprintf(stderr, "[pdf-bridge] #bg 缓存目录不可用: %s\n", real.c_str());
+            return nullptr;
+        }
         auto out = cache / (src.stem().string() + "_p" + std::to_string(bgPage) + tag);
-        if (!writeFileLocal(out, png)) return nullptr;
+        if (!writeFileLocal(out, png)) {
+            fprintf(stderr, "[pdf-bridge] #bg 落盘失败: %s (%zu bytes)\n",
+                    out.string().c_str(), png.size());
+            return nullptr;
+        }
         return setBuf(out.string());
     }
 
@@ -313,6 +418,31 @@ const char* makeEditProject(const char* sourcePath) {
         auto hashPos2 = real.find("#p");
         if (hashPos2 != std::string::npos) real.resize(hashPos2);
         return servePageFragment(real, atoi(token.c_str() + 2));
+    }
+
+    // ---- #bs<N>:<keepCsv> — 分层stratum渲染(#2966) ----
+    if (token.rfind("bs", 0) == 0) {
+        auto hashPos2 = real.find("#p");
+        if (hashPos2 != std::string::npos) real.resize(hashPos2);
+        int page = atoi(token.c_str() + 2);
+        size_t colon = token.find(':', 2);
+        std::vector<int> keep;
+        if (colon != std::string::npos) {
+            size_t q = colon + 1;
+            while (q < token.size()) {   // isSuffixToken 已校验纯数字项
+                size_t comma = token.find(',', q);
+                size_t end = (comma == std::string::npos) ? token.size() : comma;
+                if (end > q) keep.push_back(atoi(token.c_str() + q));
+                if (comma == std::string::npos) break;
+                q = comma + 1;
+            }
+        }
+        if (colon == std::string::npos) {   // 空集("#bsN:")合法, 无冒号形态拒绝
+            fprintf(stderr, "[pdf-bridge] #bs 拒绝(协议 #bsN:keepCsv): token=%s\n",
+                    token.c_str());
+            return nullptr;
+        }
+        return serveStratum(real, page, keep);
     }
 
     // ---- #thN[:maxDim] — 单页缩略图(#2960) ----
