@@ -81,7 +81,7 @@ endif()
 
 # 版本注入源文件 (仅此文件受版本变化影响, 避免全量重编译)
 set(PDF_PLUGIN_DESCRIPTION
-    "PDF 文档查看 (PDFium 渲染, 多页文档, 切换图片优先翻页) v${PDF_PLUGIN_VERSION}")
+    "v${PDF_PLUGIN_VERSION}")
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/pdf_version_gen.cpp.in"
     "${CMAKE_CURRENT_BINARY_DIR}/pdf_version_gen.cpp"
@@ -172,18 +172,22 @@ if(EXISTS "${PDFIUM_DIR}/LICENSE")
         "${PDFIUM_DIR}/LICENSE" "${PLUGIN_OUT_DIR}/LICENSE-pdfium.txt")
 endif()
 
-# ---- 独立单元测试 (不依赖 fcc 宿主): stub HostApi 直接验证插件功能 ----
-option(FCC_BUILD_TEST "Build fcc_pdf_test standalone plugin test" ON)
-if(FCC_BUILD_TEST)
-    add_executable(fcc_pdf_test test/test_plugin_host.cpp)
-    target_include_directories(fcc_pdf_test PRIVATE api)
-    if(MSVC)
-        target_compile_options(fcc_pdf_test PRIVATE /utf-8 /W1)
-        set_target_properties(fcc_pdf_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
-    endif()
-    # 依赖插件的运行时拷贝: 测试运行前确保 dll/pdfium.dll 可加载
-    add_dependencies(fcc_pdf_test fcc_pdf_plugin)
+# ---- 单元测试目标: 默认不生成 (build.bat 默认只编译插件本体, 省掉各测试 exe
+# 重复编译同一批 src 的开销; build.bat test / -DFCC_BUILD_TESTS=ON 时才生成) ----
+option(FCC_BUILD_TESTS "Build standalone test executables (OFF = plugin only)" OFF)
+if(NOT FCC_BUILD_TESTS)
+    return()
 endif()
+
+# ---- 独立单元测试 (不依赖 fcc 宿主): stub HostApi 直接验证插件功能 ----
+add_executable(fcc_pdf_test test/test_plugin_host.cpp)
+target_include_directories(fcc_pdf_test PRIVATE api)
+if(MSVC)
+    target_compile_options(fcc_pdf_test PRIVATE /utf-8 /W1)
+    set_target_properties(fcc_pdf_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+# 依赖插件的运行时拷贝: 测试运行前确保 dll/pdfium.dll 可加载
+add_dependencies(fcc_pdf_test fcc_pdf_plugin)
 
 # ---- 矢量格式层单测(纯格式编解码, 零 PDFium/宿主依赖): 直接编译源文件 ----
 add_executable(fcc_pdf_vecfmt_test test/test_pdf_vector.cpp src/pdf_fcc_format.cpp)

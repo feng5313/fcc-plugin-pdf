@@ -6,20 +6,29 @@
 // 2. Plugin exports ONE function: fcc_plugin_get_api() returning a struct
 // 3. Host provides an FccHostApi struct to the plugin for callbacks
 // 4. ABI stable via explicit C interface + version field
-// 5. FccHostApi 仅做尾部追加(append-only), FCC_PLUGIN_API_VERSION
-//    = 当前布局版本(结构体尾部追加序号最大值, 与下方 vN 历史标记一致):
-//      - 插件编译时的头版本决定其可见的 FccHostApi 字段范围;
-//      - 旧插件(小 version)只读前段字段, 在新 host 上天然兼容;
-//      - 插件在 init 里应检查 host->version >= 需要的 vN 再调用该 vN 函数;
-//      - host 拒绝 version > FCC_PLUGIN_API_VERSION 的插件(其可能读越界)。
-//   v37 例外: v32~v36 的 python_* 4字段已删除(python plugin 移除), 中段
-//   布局变化 → MIN 同步提到 37, 拒绝一切旧布局插件(字段错位=崩溃)。
-//   v47: FccFileFormatPluginFuncs 尾部追加 make_edit_project/
-//   save_back_to_source(通用编辑提供者协议, 宿主侧按 version>=47 判空;
-//   结构体拷贝按版本截断防旧插件越界读)。
-//   v48: FccHostApi 尾部追加 register_system_association(插件格式系统
-//   默认关联声明: 主体走勾选同链设 UserChoice+Hash, 「自动」开关与用户
-//   意愿门控内聚在主体侧, 任何插件格式通用, 主体零格式知识)。
+// 5. FccHostApi is append-only at the tail, FCC_PLUGIN_API_VERSION
+//    = the current layout version (largest tail-append sequence number,
+//    matching the vN history markers below):
+//      - the header version a plugin was compiled against determines the
+//        FccHostApi field range it can see;
+//      - old plugins (smaller version) only read front fields and are
+//        naturally compatible on newer hosts;
+//      - a plugin should check host->version >= the required vN in init
+//        before calling that vN function;
+//      - the host rejects plugins with version > FCC_PLUGIN_API_VERSION
+//        (they may read out of bounds).
+//   v37 exception: the v32~v36 python_* 4 fields were removed (python
+//   plugin dropped) — a mid-struct layout change, so MIN moved to 37 and
+//   all older-layout plugins are rejected (field misalignment = crash).
+//   v47: FccFileFormatPluginFuncs tail-appended make_edit_project/
+//   save_back_to_source (generic edit provider protocol; host treats
+//   them as null when version < 47; struct copies are version-truncated
+//   to prevent out-of-bounds reads in old plugins).
+//   v48: FccHostApi tail-appended register_system_association (plugin
+//   file-format system default association declaration: the host core
+//   walks the same checkbox chain setting UserChoice+Hash; the "auto"
+//   toggle and user-intent gating live in the core — generic for any
+//   plugin format, core keeps zero format knowledge).
 //
 // Plugin lifecycle:
 //   1. Host LoadLibrary(plugin.dll)
@@ -31,6 +40,68 @@
 // Plugin categories (set via api->category field after init):
 //   video, image_processing, ui, input, softbody, renderer,
 //   script, file_format, audio, physics, custom
+//
+// ============================================================================
+// Plugin Publishing & Market Distribution (standard workflow)
+// ----------------------------------------------------------------------------
+// This section targets plugin authors: how to publish a plugin that users
+// can search and install with one click, following the fcc market
+// mechanics (src/plugin_market.cpp is the implementation reference).
+// The whole pipeline is serverless — publishing = pushing to GitHub,
+// distribution = users download the repository zip directly.
+//
+// ---- Publishing workflow (plugin author) ----
+// 1. The repository name MUST start with the "fcc-plugin-" prefix
+//    (e.g. fcc-plugin-pdf). The market only searches/lists repositories
+//    with this prefix (the "fcc-extension-" prefix = Lua extension,
+//    installed as a whole package under extensions/ — not for this C
+//    plugin API). GitHub is globally visible, any account can publish.
+// 2. Implement the plugin DLL per this header's protocol: export exactly
+//    fcc_plugin_get_api() returning the FccPluginApi struct; set
+//    name/category etc. fields in init().
+// 3. The compiled DLL MUST be committed into the repository (any
+//    directory depth works; repository root or a fixed release folder is
+//    recommended). The installer extracts ALL *.dll inside the zip and
+//    flattens file names into the host plugins/ directory — a
+//    source-only repository without a DLL cannot be installed.
+// 4. Name the plugin starting with "fcc_" (e.g. fcc_pdf_plugin.dll):
+//    the host only loads fcc_*.dll under plugins/ (libmpv-2.dll
+//    excluded); a DLL without the fcc_ prefix lands on disk but is
+//    never scanned or loaded.
+// 5. Dependency DLLs (e.g. pdfium.dll) go into the same repository —
+//    they are extracted and flattened the same way, living next to the
+//    plugin DLL in plugins/, resolved naturally by the LoadLibrary
+//    search path.
+// 6. (Optional) fcc_market.json at the repository root = paid
+//    declaration:
+//    {"paid":true, "price":"$2", "trial_days":30, "pay_url":"...",
+//    "id":"optional custom bookkeeping id"} — installed as
+//    plugins/<dll base name>.market.json; free plugins simply omit it.
+// 7. Push to the default branch (main/master) and the release is live.
+//    Version update = a new commit push (plugins currently have no
+//    pushed_at update badge — users re-download to update; extension
+//    packages do have an [Update] badge, plugin support may follow).
+//
+// ---- User install workflow ----
+// 1. fcc Settings -> "Extensions" page: the search box lists all GitHub
+//    fcc-plugin-*/fcc-extension-* repositories (sorted by stars); or
+//    type "owner/repo" / a repository URL directly.
+// 2. Click download: the host tries [codeload direct, gh-proxy mirror]
+//    x [proxy, bypass-proxy] candidates in order to fetch the
+//    repository zip -> in-memory unzip -> all *.dll flattened into
+//    plugins/ -> paid declaration written. DLLs locked at runtime go
+//    through the *.dll.new placeholder.
+// 3. Restart fcc to take effect: startup scans plugins/fcc_*.dll and
+//    loads them (*.dll.new placeholders are swapped in automatically).
+// 4. Disable/Enable: the toggle on the plugin row in the "Extensions"
+//    page (= config plugins.switches[<dll file name>]); takes effect
+//    after restart (disabled = startup scan skips that dll).
+// 5. Remove: the delete button on the plugin row -> the dll is renamed
+//    *.dll.deleted (when loaded at runtime), fully removed after
+//    restart. Built-in components (fcc_mpv/webm/lua/videoenc_plugin.dll,
+//    libmpv-2.dll) refuse deletion.
+// 6. The details link opens the repository page in the browser (the
+//    README shows usage).
 // ============================================================================
 
 // ============================================================================
@@ -39,8 +110,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// v39: 全屏上采样/抗锯齿回调 (#2100 DLSS插件) — Present 路径
-// sceneTex→backbuffer, 优先于内置 FXAA。渲染线程同步调用。
+// v39: fullscreen upscale / anti-alias callback (#2100 DLSS plugin) —
+// Present path sceneTex->backbuffer, takes priority over built-in FXAA.
+// Called synchronously on the render thread.
 typedef bool (*FccUpscaleFn)(void* device, void* context,
                              void* srcTex, void* dstTex,
                              int sw, int sh, int dw, int dh,
@@ -133,22 +205,29 @@ extern "C" {
 #define FCC_KEY_F11  300
 #define FCC_KEY_F12  301
 
-// (#2933) 宿主导航事件(经 input_register 回调广播): key=导航意图
-// (+1/-1=next/prev_image, +2/-2=page down/up, +3/-3=last/first_image)。
-// 宿主在图片导航意图层(showImageSkipSmall/Page/First/Last)执行前广播;
-// 插件返回 true=已接管(如多页文档在文档内翻页), 宿主跳过目录切换;
-// 返回 false=宿主继续原有导航。主线程同步(回调内勿再调用宿主导航)。
+// (#2933) Host navigation event (broadcast via input_register callbacks):
+// key = navigation intent (+1/-1 = next/prev_image, +2/-2 = page down/up,
+// +3/-3 = last/first_image). The host broadcasts this before executing the
+// image navigation intents (showImageSkipSmall/Page/First/Last); a plugin
+// returning true = handled (e.g. a multi-page document flips pages inside
+// the document), the host skips the directory switch; returning false =
+// the host continues the original navigation. Main-thread synchronous (do
+// not call host navigation again inside the callback).
 #define FCC_EVENT_NAVIGATE 102
 
 // ============================================================================
 // API Version
 // ============================================================================
-// = FccHostApi 当前布局版本(下方尾部追加的 vN 历史标记最大值)。
-// host 拒绝 version > 本值的插件; v37 起中段 python_* 字段已删除 → 布局
-// 与 v4~v36 全部不兼容, MIN=37 拒绝旧布局插件(仅同版本布局可加载)。
-#define FCC_PLUGIN_API_VERSION 48
-// host 接受的插件最低版本(v37: python_* 字段删除=中段布局变化, 旧版插件
-// 按旧偏移读字段必然错位 → 拒绝加载并日志提示更新插件)
+// = the current FccHostApi layout version (largest tail-append vN history
+// marker below). The host rejects plugins with version > this value; from
+// v37 the mid-struct python_* fields were removed — the layout is
+// incompatible with all of v4~v36, MIN=37 rejects older-layout plugins
+// (only same-layout versions can load).
+#define FCC_PLUGIN_API_VERSION 53
+// The minimum plugin version the host accepts (v37: python_* field removal
+// = mid-struct layout change; older plugins reading fields at old offsets
+// are guaranteed misaligned — rejected on load with a log hint to update
+// the plugin)
 #define FCC_PLUGIN_API_VERSION_MIN 37
 
 // Plugin categories
@@ -160,7 +239,7 @@ typedef enum {
     FCC_CAT_INPUT        = 4,   // Input handling (keyboard/mouse hooks)
     FCC_CAT_SOFTBODY     = 5,   // Soft body physics
     FCC_CAT_RENDERER     = 6,   // Custom rendering hooks
-    FCC_CAT_SCRIPT       = 7,   // Script bridge (lua; v37前为python, 数值不变)
+    FCC_CAT_SCRIPT       = 7,   // Script bridge (lua; was python before v37, value unchanged)
     FCC_CAT_FILE_FORMAT  = 8,   // File format decoder/encoder (images, docs, archives, etc.)
     FCC_CAT_AUDIO        = 9,   // Audio playback/processing
     FCC_CAT_PHYSICS      = 10,  // Full physics system takeover
@@ -190,7 +269,7 @@ typedef struct FccHostApi {
     // ---- Viewer / Display state ----
     float (*viewer_get_scale)();
     void  (*viewer_set_scale)(float s);
-    void  (*viewer_set_scale_direct)(float s); // 直接设置scale不走动画
+    void  (*viewer_set_scale_direct)(float s); // set scale directly, skipping animation
     float (*viewer_get_offset_x)();
     float (*viewer_get_offset_y)();
     void  (*viewer_set_offset)(float x, float y);
@@ -243,7 +322,7 @@ typedef struct FccHostApi {
     // ---- UI hooks ----
     // Register a menu item shown in right-click context menu
     void (*ui_register_menu)(const char* label, void (*callback)(void*), void* userdata);
-    // Set menu item placement: show after this built-in label (e.g. "视频截帧")
+    // Set menu item placement: show after this built-in label (e.g. "Video Frame Grab")
     void (*ui_set_menu_after)(const char* label, const char* afterLabel);
     // Set menu item conditional visibility callback (return false to hide)
     void (*ui_set_menu_visible)(const char* label, bool (*callback)(void*), void* userdata);
@@ -256,7 +335,8 @@ typedef struct FccHostApi {
     // Register keyboard/mouse event callback
     // callback receives: event_type, key, x, y, modifiers
     // event_type: 0=key_down, 1=key_up, 2=mouse_move, 3=mouse_down, 4=mouse_up, 5=wheel,
-    //             102=FCC_EVENT_NAVIGATE(宿主导航事件, 见顶部宏; 返回true=接管)
+    //             102=FCC_EVENT_NAVIGATE (host navigation event, see macro
+    //             at top; return true = handled)
     void (*input_register)(bool (*callback)(int event_type, int key, int x, int y, int modifiers, void*), void* userdata);
     // Simulate input (inject events)
     void (*input_inject_key)(int key, bool down);
@@ -483,7 +563,7 @@ typedef struct FccHostApi {
     // Register a custom keybind action from a plugin.
     // action_id: unique identifier (e.g. "music_next_cover")
     // label: display name shown in keybind settings (will be i18n'd if translation exists)
-    // category: display category for grouping in settings (e.g. "音乐封面")
+    // category: display category for grouping in settings (e.g. "Music Cover")
     // callback: called when the action is triggered via keybind
     // userdata: passed to callback
     void (*keybind_register_action)(const char* action_id, const char* label,
@@ -793,224 +873,361 @@ typedef struct FccHostApi {
     void (*rebuild_lyrics)(const char* musicPath);
 
     // ---- v30: Env singleton access + generic RPC (append-only) ----
-    // Env 单例(全局状态统一注册表)的 JSON 访问:
-    //   env_get_json(name) → 值 JSON 字符串(静态缓冲, 立即拷贝; 失败 nullptr)
-    //   env_set_json(name, jsonVal) → 0=成功
-    //   env_list_json(prefix) → 字段元信息数组 JSON(可为 nullptr=无前缀过滤)
+    // JSON access to the Env singleton (unified global state registry):
+    //   env_get_json(name) -> value JSON string (static buffer, copy
+    //                         immediately; nullptr on failure)
+    //   env_set_json(name, jsonVal) -> 0 on success
+    //   env_list_json(prefix) -> field metadata array JSON (nullptr = no
+    //                            prefix filter)
     const char* (*env_get_json)(const char* name);
     int  (*env_set_json)(const char* name, const char* jsonVal);
     const char* (*env_list_json)(const char* prefix);
-    // 通用 RPC: domain("app"/"env"/"particle"/"fbx"/...) + op + JSON 参数
-    // → JSON 结果字符串(静态缓冲, 立即拷贝)
+    // Generic RPC: domain ("app"/"env"/"particle"/"fbx"/...) + op + JSON
+    // args -> JSON result string (static buffer, copy immediately)
     const char* (*fcc_rpc)(const char* domain, const char* op,
                            const char* jsonArgs);
 
     // ---- v31: Shell thumbnail refresh (append-only) ----
-    // 侧车封面(.fcc_cache/<完整文件名>.jpg)更新后资源管理器不刷新 — Windows
-    // thumbcache 按源文件 mtime/size 签名缓存(SHCNE_UPDATEITEM 打不穿),
-    // 唯一有效手段 = 源文件 mtime 前进 2s 改签名。本回调:
-    //   1) sourcePath mtime +2s(仅前进, 不动内容)
-    //   2) coverPath mtime := 源新 mtime — 保持 cache>=src 命中规则, 防
-    //      shell 扩展判 miss 用默认帧重新生成覆盖刚设的封面
-    //   3) SHChangeNotify(SHCNE_UPDATEITEM) 刷新视图
-    // 返回 true=签名已变更(封面将在 explorer 下次取图时生效)。
+    // Explorer does not refresh after a sidecar cover (.fcc_cache/<full
+    // file name>.jpg) update — Windows thumbcache keys on the source
+    // file's mtime/size signature (SHCNE_UPDATEITEM cannot punch through).
+    // The only effective fix = advance the source file mtime by 2s to
+    // change the signature. This callback:
+    //   1) sourcePath mtime +2s (forward only, content untouched)
+    //   2) coverPath mtime := new source mtime — keeps the cache>=src hit
+    //      rule, preventing the shell extension from treating it as a
+    //      miss and regenerating a default frame over the just-set cover
+    //   3) SHChangeNotify(SHCNE_UPDATEITEM) refreshes the view
+    // Returns true = signature changed (cover takes effect the next time
+    // explorer fetches the image).
     bool (*shell_refresh_thumbnail)(const char* sourcePath, const char* coverPath);
 
     // ---- v32: FPK/VFS (disk first, then .fpk resource pack) ----
-    // vfs_read: buf==NULL 时只写 *outSize; 缓冲不足返回 2 且 *outSize=所需字节。
-    // 返回 1=已拷贝, 2=需更大缓冲, 0=不存在, -1=错误。
+    // vfs_read: when buf==NULL only writes *outSize; returns 2 with
+    // *outSize = required bytes when the buffer is too small.
+    // Returns 1=copied, 2=larger buffer needed, 0=not found, -1=error.
     int (*vfs_read)(const char* path, void* buf, int bufCap, int* outSize);
-    int (*vfs_exists)(const char* path);  // 1=文件存在
+    int (*vfs_exists)(const char* path);  // 1 = file exists
     int (*vfs_stat)(const char* path, int64_t* mtimeUnix, int64_t* size);
-    // 列目录(含 fpk 虚拟项), JSON 同 list_files; 虚拟目录亦可列。
+    // List directory (including fpk virtual items), JSON same as
+    // list_files; virtual directories can be listed too.
     int (*vfs_list)(const char* dir, char* outBuf, int outBufSize);
 
-    // ---- v33: UI绘制回调活跃度 (append-only) ----
-    // 在 ui_register_draw 回调内调用: 本回调本帧无实际绘制内容时传 false,
-    // 宿主据此判定"无插件UI需要持续渲染" → 静态画面空闲休眠优化生效
-    // (否则全速重绘+Present, 4K下每帧DWM合成~3ms纯浪费)。
-    // 有任何绘制输出时传 true 恢复。不调用=恒视为活跃(向后兼容)。
-    // 回调外调用: 应用于本插件全部绘制回调。
+    // ---- v33: UI draw callback activity (append-only) ----
+    // Call inside the ui_register_draw callback: pass false when this
+    // frame produced no actual draw content; the host then treats it as
+    // "no plugin UI needs continuous rendering" -> the static-image idle
+    // sleep optimization kicks in (otherwise full-speed redraw+Present,
+    // ~3ms pure waste per frame in DWM compositing at 4K).
+    // Pass true to resume when any draw output exists. Not calling =
+    // always treated as active (backward compatible).
+    // Called outside the callback: applies to all draw callbacks of this
+    // plugin.
     void (*ui_draw_set_active)(bool active);
 
-    // ---- v34: 扩展自注册RPC域桥 (append-only) ----
-    // 插件 init 时调用一次注册桥函数(传 nullptr=清除注册)。
-    // 桥: fccRpcDispatch 对未知域回调 bridge(domain, op, jsonArgs)
-    // → JSON结果字符串(静态缓冲, 调用方立即拷贝) 或 nullptr=域未注册
-    // (宿主回落"unknown domain"报错)。
-    // 调用线程: HTTP线程或lua worker线程 — 插件实现需自行保证线程安全
-    // (lua插件将非worker调用排队到lua worker串行执行, 同步等待≤10s)。
+    // ---- v34: Extension self-registered RPC domain bridge (append-only) ----
+    // Call once during plugin init to register the bridge function
+    // (nullptr = clear registration).
+    // Bridge: fccRpcDispatch calls bridge(domain, op, jsonArgs) for
+    // unknown domains -> JSON result string (static buffer, caller copies
+    // immediately) or nullptr = domain not registered (host falls back to
+    // "unknown domain" error)
+    // Calling thread: HTTP thread or lua worker thread — the plugin
+    // implementation must guarantee its own thread safety (lua plugins
+    // queue non-worker calls to the lua worker for serialized execution,
+    // synchronous wait <= 10s).
     void (*rpc_register_ext_bridge)(const char* (*bridge)(const char* domain,
                                                            const char* op,
                                                            const char* jsonArgs));
 
-    // ---- v35: lua worker RPC调用者标记 (append-only) ----
-    // lua插件 l_rpc 入口调用: 置位thread_local标记(实现见particle_ui.cpp),
-    // rpcOnOwnerSync 据此对lua worker发起的粒子RPC用短超时(250ms) —
-    // owner忙(全粒子组shader编译0.3~7s)时10s阻塞=lua worker全停
-    // (tick/key/on_render冻结)。短超时快失败,lua侧重试节奏自然限流;
-    // HTTP/其他线程保持10s(交互级)。
+    // ---- v35: lua worker RPC caller marker (append-only) ----
+    // Called at the lua plugin l_rpc entry: sets a thread_local marker
+    // (implementation in particle_ui.cpp); rpcOnOwnerSync uses it to apply
+    // a short timeout (250ms) to particle RPCs issued from the lua worker —
+    // when the owner is busy (full particle-group shader compilation
+    // 0.3~7s), a 10s block would stall the whole lua worker (tick/key/
+    // on_render frozen). Short timeout fails fast, and the natural retry
+    // rhythm on the lua side self-throttles; HTTP/other threads keep 10s
+    // (interactive grade).
     void (*mark_rpc_caller_lua_worker)();
 
-    // ---- v36: GPU驱动初始化串行锁桥 (append-only) ----
-    // NV驱动对GL上下文/窗口创建持全局串行锁: 同进程并发的GL创建会互踢
-    // (实测: 视频渲染线程rc_create首绑 vs 粒子worker glfwCreateWindow并发
-    // → CreateWindow 13.7s + rc_create与worker后续MakeContextCurrent永久
-    // 互卡 + 主线程消息泵12.7s(窗口忙碌) + 挂起加载永不补发(视频无画面))。
-    // 宿主侧粒子worker窗口/热重载bg窗口已进命名互斥体FccGpuInitLock;
-    // 视频插件的lite-GL ctx创建(预读槽)与rc_create(GL探测/首绑)经本桥
-    // 同样入锁排队。timeoutMs有界等待; true=持锁(须gpu_init_lock_release
-    // 归还); false=超时/失败(调用方无锁直跑, 与旧行为一致)。
+    // ---- v36: GPU driver init serialization lock bridge (append-only) ----
+    // The NV driver holds a global serialization lock on GL context/window
+    // creation: concurrent GL creation in the same process can evict each
+    // other (measured: video render thread rc_create first-bind vs particle
+    // worker glfwCreateWindow concurrency -> CreateWindow 13.7s + rc_create
+    // and the worker's later MakeContextCurrent permanently interlock +
+    // main thread message pump 12.7s busy + pending load never re-issued
+    // (video shows nothing)). Host-side particle worker window / hot-reload
+    // bg window already sit in the named mutex FccGpuInitLock; the video
+    // plugin's lite-GL ctx creation (prefetch slot) and rc_create (GL
+    // probe/first-bind) queue into the same lock through this bridge.
+    // timeoutMs is a bounded wait; true = lock held (must release via
+    // gpu_init_lock_release); false = timeout/failure (caller runs without
+    // the lock, same as the old behavior).
     bool (*gpu_init_lock_acquire)(int timeoutMs);
     void (*gpu_init_lock_release)(void);
-    // #9640续: 等待宿主GL窗口创建阶段完成(粒子worker窗口+共享窗+
-    // MakeContextCurrent, 或粒子系统禁用/失败判定完成)。视频预读的mpv
-    // 装载(解码器探测在驱动层创建D3D/CUDA对象)须排在其后 — 与worker
-    // CreateWindow并发会互踢NV驱动全局锁(实测CreateWindow 8.7~13.7s+
-    // 主线程消息泵7.7~12.7s忙碌)。maxMs有界; true=阶段完成, false=超时
-    // (调用方照跑)。
+    // #9640 follow-up: wait for the host GL window creation phase to
+    // finish (particle worker window + shared window + MakeContextCurrent,
+    // or particle system disabled/failed determination). The video
+    // prefetch's mpv load (decoder probing creates D3D/CUDA objects at the
+    // driver level) must run after it — concurrent with the worker's
+    // CreateWindow it evicts the NV driver global lock (measured
+    // CreateWindow 8.7~13.7s + main thread message pump 7.7~12.7s busy).
+    // maxMs bounded; true = phase complete, false = timeout (caller runs
+    // anyway).
     bool (*gl_window_phase_wait)(int maxMs);
-    // #9640续: GL初始化风暴标记 — rc_create/lite-GL创建的驱动争用窗口内
-    // 成对调用(Enter/Exit, RAII保证)。风暴期宿主跳过SetWindowRgn提交: 其
-    // DWM同步实测卡数十秒, 且win32k锁饿死主线程消息泵(窗口忙碌40s)。
+    // #9640 follow-up: GL init storm marker — call in pairs
+    // (Enter/Exit, RAII guaranteed) inside the driver contention window
+    // of rc_create/lite-GL creation. During the storm the host skips
+    // SetWindowRgn commits: its DWM sync measured tens of seconds stuck,
+    // and the win32k lock starves the main thread message pump (window
+    // busy 40s).
     void (*gl_storm_begin)();
     void (*gl_storm_end)();
 
-    // ---- v37: 插件RPC域注册v2 (append-only) ----
-    // v34 rpc_register_ext_bridge 的升级版: 带插件身份与声明的域清单,
-    // 宿主 plugin RPC 域(plugin.list/rpc_domains/call)据此枚举与定向分发。
-    //   plugin_name: 注册者插件名(如 "lua_bridge"; 空=拒绝)
-    //   domains_csv: 当前声明的域, 逗号分隔(如 "game,tools"); 可多次调用
-    //                刷新全量清单(lua侧 rpc_register 后同步); 空串=未声明
-    //   bridge:      桥函数(签名同v34); 传 nullptr = 按 plugin_name 注销
-    // 分发优先级: v37注册表域名匹配 → v34单桥(兼容) → unknown domain。
-    // 调用线程: 插件自身线程(lua worker等) — 宿主侧注册表自带锁。
+    // ---- v37: Plugin RPC domain registration v2 (append-only) ----
+    // Upgrade of v34 rpc_register_ext_bridge: carries plugin identity and
+    // the declared domain list; the host plugin RPC domain
+    // (plugin.list/rpc_domains/call) enumerates and dispatches by it.
+    //   plugin_name: registering plugin name (e.g. "lua_bridge"; empty =
+    //                rejected)
+    //   domains_csv: currently declared domains, comma separated (e.g.
+    //                "game,tools"); can be called repeatedly to refresh
+    //                the full list (synced after lua-side rpc_register);
+    //                empty string = undeclared
+    //   bridge:      bridge function (same signature as v34); nullptr =
+    //                unregister by plugin_name
+    // Dispatch priority: v37 registry domain match -> v34 single bridge
+    // (compat) -> unknown domain.
+    // Calling thread: the plugin's own thread (lua worker etc.) — the
+    // host-side registry has its own lock.
     void (*rpc_register_domains)(const char* plugin_name,
                                  const char* domains_csv,
                                  const char* (*bridge)(const char* domain,
                                                        const char* op,
                                                        const char* jsonArgs));
 
-    // ---- v38: 看门狗心跳桥 (#9707/#9710, append-only) ----
-    // 插件线程(如 mpv 渲染线程)经此注册/心跳; 宿主侧 relaxed 原子实现
-    // (x86 普通 mov, 零性能损失)。register 返回槽句柄(供 beat); 旧宿主
-    // (version<38)返回 -1, beat(-1) 安全无操作。
+    // ---- v38: Watchdog heartbeat bridge (#9707/#9710, append-only) ----
+    // Plugin threads (e.g. the mpv render thread) register/beat through
+    // this; host side is a relaxed-atomic implementation (plain x86 mov,
+    // zero performance cost). register returns a slot handle (for beat);
+    // old hosts (version<38) return -1, beat(-1) is a safe no-op.
     int (*watchdog_register)(const char* name, const char* entry,
                              unsigned timeoutMs);
     void (*watchdog_beat)(int slot);
-    // 线程退出时停检本槽 — 防已死线程的槽在超时后误报"卡死"。
-    // beat(-1)/unregister(-1) 均安全无操作。
+    // Stops checking this slot on thread exit — prevents a dead thread's
+    // slot from falsely reporting "stuck" after a timeout.
+    // beat(-1)/unregister(-1) are both safe no-ops.
     void (*watchdog_unregister)(int slot);
-    // 临时调整槽超时预算(#9711: 默认500ms纪律; 已知长操作如 rc_create
-    // 最长60s/预读整文件装载 临时抬高, 事后复原)。
+    // Temporarily adjust a slot's timeout budget (#9711: default 500ms
+    // discipline; known long ops like rc_create up to 60s / prefetch whole-
+    // file loading raise it temporarily, restore afterwards).
     void (*watchdog_set_timeout)(int slot, unsigned ms);
 
-    // ---- v39: 上采样/抗锯齿器挂载 (#2100 DLSS插件, append-only) ----
-    // 插件(DLSS等)注册全屏处理回调: Present 路径 sceneTex→backbuffer,
-    // 优先于内置直拷。同分辨率(DLAA 模式 AI 抗锯齿)或未来低→高
-    // 超分。回调在渲染线程(主线程) Present 时调用, 必须同步完成并返回:
-    //   true  = 已处理 backbuffer 内容(跳过内置直拷)
-    //   false = 本帧不处理(回退内置路径; 插件可按需逐帧决策)
+    // ---- v39: Upscaler / anti-aliaser mount (#2100 DLSS plugin, append-only) ----
+    // A plugin (DLSS etc.) registers a fullscreen processing callback:
+    // Present path sceneTex->backbuffer, ahead of the built-in direct
+    // copy. Same resolution (DLAA mode AI anti-alias) or future low->high
+    // upscaling. The callback is invoked on the render thread (main
+    // thread) at Present and must complete synchronously and return:
+    //   true  = backbuffer content handled (skip built-in direct copy)
+    //   false = skip this frame (fall back to built-in path; the plugin
+    //           may decide per-frame)
     // device/context: ID3D11Device*/ID3D11DeviceContext*
-    // src/dst: ID3D11Texture2D* (src=sceneTex 离屏场景, dst=backbuffer)
-    // reset: 场景/尺寸切换等时序断裂(插件应重置时序累积历史)
-    // 传 nullptr 注销。
+    // src/dst: ID3D11Texture2D* (src = sceneTex offscreen scene, dst =
+    // backbuffer)
+    // reset: timeline break like scene/size switch (the plugin should
+    // reset temporal accumulation history)
+    // Pass nullptr to unregister.
     void (*register_upscaler)(FccUpscaleFn upscale);
 
-    // ---- v40: 输入状态查询 (#10830, append-only) ----
-    // 键盘单键当前是否按下。glfwKey: GLFW键码(与 events 键事件/key_code()
-    // 同键空间)。权威源=宿主WndProc驱动状态(失焦清零, 注入键同步)。
-    // 任意线程可调(读取容忍一帧陈旧)。
+    // ---- v40: Input state queries (#10830, append-only) ----
+    // Whether a keyboard key is currently down. glfwKey: GLFW key code
+    // (same key space as events key events/key_code()). Authoritative
+    // source = host WndProc-driven state (cleared on focus loss, synced
+    // with injected keys). Any thread may call (read tolerates one stale
+    // frame).
     bool (*key_down)(int glfwKey);
-    // 鼠标单键当前是否按下。button编码与 events 鼠标事件一致:
-    // 0=左 1=中 2=右。源=GetAsyncKeyState系统电平(与宿主拖拽判定同源)。
-    // 任意线程可调。
+    // Whether a mouse button is currently down. Button encoding matches
+    // events mouse events: 0=left 1=middle 2=right. Source =
+    // GetAsyncKeyState system level (same source as host drag
+    // detection). Any thread may call.
     bool (*mouse_down)(int button);
 
-    // ---- v41: i18n自定义语种注册 (#2400, append-only) ----
-    // 注册自定义语种(code+显示名)进可选列表(设置面板可见可选), 配合v14
-    // add_translation填译文。宿主i18n互斥锁保护, 任意线程可调。
+    // ---- v41: i18n custom language registration (#2400, append-only) ----
+    // Register a custom language (code + display name) into the optional
+    // list (selectable in the settings panel), combined with v14
+    // add_translation to fill in translations. Protected by the host i18n
+    // mutex; any thread may call.
     void (*add_language)(const char* code, const char* name);
-    // 从任意路径读取语言配置json合并入运行期表(合并项=运行期注册级:
-    // 覆盖既有, 官方res/i18n懒加载不得覆盖)。json形态: 单语种
-    // {"name"?:..,"translations":{...}}(此时lang_code必需) /
-    // {"languages":{code:{name,translations}}} / dumpAll{code:{...}}。
-    // 合并≥1条返回true。任意线程可调。
+    // Read a language config json from any path and merge it into the
+    // runtime table (merged items = runtime-registration grade: overwrite
+    // existing; official res/i18n lazy loads must not be overwritten).
+    // json shapes: single language
+    // {"name"?:..,"translations":{...}} (lang_code required then) /
+    // {"languages":{code:{name,translations}}} / dumpAll{code:{...}}.
+    // Returns true when >= 1 entry merged. Any thread may call.
     bool (*load_language_file_json)(const char* path_utf8, const char* lang_code);
-    // 当前可选语种JSON: [{"code":..,"name":..(显示名,空=code)},...]。
-    // 静态缓冲—有效期至下次调用(同get_language规则)。
+    // Currently available languages JSON:
+    // [{"code":..,"name":..(display name, empty=code)},...]
+    // Static buffer — valid until the next call (same rule as
+    // get_language).
     const char* (*list_languages_json)();
-    // 切换当前UI语言到已注册code(设置面板语言radio完全同语义:
-    // 应用+持久化fcc.json; 内部经主线程执行。#2624: language.json已废除)。
+    // Switch the current UI language to a registered code (exact same
+    // semantics as the settings panel language radio: apply + persist to
+    // fcc.json; executed on the main thread internally. #2624:
+    // language.json is obsolete).
     bool (*set_language)(const char* code);
 
-    // ---- v42: 子菜单 + 文件列表排序 (#12470, append-only) ----
-    // 弹出菜单内的子菜单（须在 ui_begin_popup* 返回 true 的作用域内成对
-    // 使用：ui_begin_menu 返回 true 后渲染子项，最后调用 ui_end_menu）。
+    // ---- v42: Submenus + file list sorting (#12470, append-only) ----
+    // Submenu inside a popup menu (must be used pairwise within the scope
+    // where ui_begin_popup* returned true: render child items after
+    // ui_begin_menu returns true, then call ui_end_menu).
     bool (*ui_begin_menu)(const char* label, bool enabled);
     void (*ui_end_menu)();
-    // 按模式重排当前文件列表并保持当前项锚定(同文件新下标)：
-    // mode 0=名称(Explorer自然序) 1=时间(mtime) 2=类型(扩展名) 3=大小(字节)；
-    // ascending 非0=升序。列表物理序即胶片条/图片预读/视频预读的邻近序，
-    // 重排后一切邻居判断自动跟随。必须主线程(ImGui帧内)调用。
+    // Re-sort the current file list by mode, keeping the current item
+    // anchored (new index of the same file):
+    // mode 0=name (Explorer natural order) 1=time (mtime) 2=type
+    // (extension) 3=size (bytes); non-zero ascending = ascending order.
+    // The list's physical order is the proximity order for the filmstrip/
+    // image prefetch/video prefetch — after re-sorting all neighbor
+    // decisions follow automatically. Must be called on the main thread
+    // (inside an ImGui frame).
     void (*sort_file_list)(int mode, int ascending);
-    // 查询当前文件列表排序 spec（供菜单勾选态）。
+    // Query the current file list sort spec (for menu check states).
     void (*get_file_sort_spec)(int* outMode, int* outAscending);
 
-    // ---- v43: 最近提交项右侧的矢量对勾 (#12470续, append-only) ----
-    // 在最近提交的菜单项/控件矩形右侧绘制 ImGui 原生矢量对勾(与
-    // MenuItem selected 同款 RenderCheckMark 绘制 — 纯矢量, 不依赖
-    // 任何字体字形, 全语言字体环境渲染一致)。须在 ui_menu_item 等
-    // 提交项后立即调用(ImGui帧内)。
+    // ---- v43: Vector checkmark right of the last submitted item (#12470
+    // follow-up, append-only) ----
+    // Draw an ImGui native vector checkmark to the right of the most
+    // recently submitted menu item / control rect (same RenderCheckMark
+    // drawing as MenuItem selected — pure vector, depends on no font
+    // glyph, renders identically in every language font environment).
+    // Must be called immediately after submitting items like
+    // ui_menu_item (inside an ImGui frame).
     void (*ui_draw_item_checkmark)();
 
-    // ---- v44: Shift 修饰键状态 (#12488 滚轮缩放1像素步进, append-only) ----
-    // 当前Shift键是否按下(与 ui_key_ctrl 同源: ImGui IO键态)。插件UI滚轮的
-    // 精细步进(如预览条缩略图按1像素缩放)需要读取。须在ImGui帧内调用。
+    // ---- v44: Shift modifier state (#12488 wheel zoom 1px step, append-only) ----
+    // Whether the Shift key is currently down (same source as
+    // ui_key_ctrl: ImGui IO key state). Needed for fine stepping of
+    // plugin UI wheels (e.g. preview-strip thumbnails zooming by 1
+    // pixel). Must be called inside an ImGui frame.
     bool (*ui_key_shift)();
 
-    // ---- v45: 主窗口句柄 (#2665 wid视频窗整合, append-only) ----
-    // 返回 fcc 主窗口 HWND(视频wid窗的位置同步/z-order/输入转发锚点)。
-    // 非Windows平台返回 nullptr。
+    // ---- v45: Main window handle (#2665 wid video window integration,
+    // append-only) ----
+    // Returns the fcc main window HWND (the anchor for the video wid
+    // window's position sync / z-order / input forwarding).
+    // Returns nullptr on non-Windows platforms.
     void* (*get_main_hwnd)();
 
-    // ---- v46: Node/Entity 引擎通道 (refine-plan P0, append-only) ----
-    // 引擎通用 JSON RPC(引擎自举详见 engine/engine_rpc.h op 协议注释):
+    // ---- v46: Node/Entity engine channel (refine-plan P0, append-only) ----
+    // Engine-generic JSON RPC (engine bootstrap details in the
+    // engine/engine_rpc.h op protocol comments):
     //   op: classes/create/find/info/get/set/list_props/list_signals/emit/
     //       on/off/poll_events/destroy/rename/tree/stats
-    // 返回静态 thread_local 缓冲 JSON 字符串(立即拷贝); 失败 {"error":..}。
-    // 任意线程可调: 内部经 mainThreadSync 路由主线程执行(Node 树仅主
-    // 线程访问的红线, refine-plan §3.5)。
+    // Returns a static thread_local buffer JSON string (copy immediately);
+    // failure {"error":..}.
+    // Any thread may call: routed to the main thread via mainThreadSync
+    // internally (the Node tree is main-thread-only access — a hard red
+    // line, refine-plan §3.5).
     const char* (*engine_rpc)(const char* op, const char* jsonArgs);
 
-    // ---- v47: 缩略图代际查询 (#2797 预览条实时刷新, append-only) ----
-    // 返回 path 当前内存缓存条目的 readySeq(>0=有新一代像素待取),
-    // 0=无就绪条目(poll_thumbnail 是 one-shot: 取走后内存条目删除,
-    // 重新生成 publish 后条目复活且 seq 前进)。Lua 预览条对已显示
-    // (state=ready)条目低频查询, seq>0 → 释放旧纹理重新 request+poll
-    // = 旋转/特效/封面更新后预览条实时刷新。任意线程可调(内部有锁)。
+    // ---- v47: Thumbnail revision query (#2797 preview strip live refresh,
+    // append-only) ----
+    // Returns the readySeq of path's current in-memory cache entry (>0 =
+    // a new generation of pixels is ready to fetch), 0 = no ready entry
+    // (poll_thumbnail is one-shot: the in-memory entry is deleted once
+    // taken; after regeneration and publish the entry revives and the seq
+    // advances). The Lua preview strip low-frequency queries entries
+    // already shown (state=ready); seq>0 -> release the old texture and
+    // re-request+poll = the preview strip refreshes live after
+    // rotation/effects/cover updates. Any thread may call (locked
+    // internally).
     uint64_t (*thumbnail_revision)(const char* path);
 
-    // ---- v48: 插件格式系统默认关联 (#2940, append-only) ----
-    // 插件声明「把 ext 设为系统默认打开程序」: 主体内部走设置页勾选完全
-    // 同链(ProgID键树→.ext默认值→UserChoice/UserChoiceLatest+Hash→
-    // OpenWithProgids→闭环权威复查), 与手动勾选效果一致。ext 带点/不带点
-    // 均可(如 ".heic")。门控内聚在主体侧(插件零配置知识):
-    //   1) 设置「文件关联→自动」总开关(association.auto_associate)关闭时跳过;
-    //   2) 用户在设置页显式取消过该扩展名关联后不再自动重关(尊重用户意愿);
-    //   3) 已是 fcc 默认时幂等跳过(不重写 UserChoice 避免无谓竞态)。
-    // 返回: 0=失败/参数空(非Windows恒0) 1=本次新设为默认
-    //       2=已是 fcc 默认(幂等) 3=跳过(「自动」关或用户已取消过)。
-    // 插件加载不应依赖本结果(失败仅日志不阻断)。任意线程可调(内部串行化)。
+    // ---- v48: Plugin format system default association (#2940,
+    // append-only) ----
+    // A plugin declares "set ext as the system default open-with program":
+    // the core internally walks the exact same chain as the settings-page
+    // checkbox (ProgID key tree -> .ext default value ->
+    // UserChoice/UserChoiceLatest+Hash -> OpenWithProgids -> closed-loop
+    // authoritative recheck), identical to manual checking. ext with or
+    // without the dot works (e.g. ".heic"). Gating is core-side (the
+    // plugin needs zero config knowledge):
+    //   1) skipped when the Settings "File association -> Auto" master
+    //      switch (association.auto_associate) is off;
+    //   2) never re-associated automatically once the user explicitly
+    //      unchecked that extension in settings (respect user intent);
+    //   3) idempotent skip when fcc is already the default (no UserChoice
+    //      rewrite, avoiding pointless races).
+    // Returns: 0=failed/empty arg (always 0 on non-Windows) 1=newly set
+    // as default this call 2=already fcc default (idempotent) 3=skipped
+    // ("Auto" off or user previously unchecked).
+    // Plugin loading must not depend on this result (failure only logs,
+    // never blocks). Any thread may call (serialized internally).
     int (*register_system_association)(const char* ext);
 
-    // ---- v49: 查看器条目快照 (#2923 多页格式预览条, append-only) ----
-    // 返回当前查看器列表的 JSON 快照(静态 thread_local 缓冲, 立即拷贝):
+    // ---- v49: Viewer entries snapshot (#2923 multi-page format preview
+    // strip, append-only) ----
+    // Returns a JSON snapshot of the current viewer list (static
+    // thread_local buffer, copy immediately):
     //   {"count":N,"current":I,"entries":[{"src":"D:\\x\\a.pdf#p3","page":3},...]}
-    // 多页插件格式文件已展开为逐页虚拟条目(src 含 "#pN" 页键, page=页号,
-    // 普通条目 page=-1)。任意线程可调(内部经 mainThreadSync 主线程执行,
-    // 条目变更均发生在主线程)。
+    // Multi-page plugin-format files are already expanded into per-page
+    // virtual entries (src contains the "#pN" page key, page = page
+    // number, plain entries have page=-1). Any thread may call (routed
+    // to the main thread via mainThreadSync internally; entry changes
+    // all happen on the main thread).
     const char* (*get_viewer_entries)();
+
+    // ---- v50: Drag gesture state programmatic injection (#2946 drag
+    // flicker forensics, append-only) ----
+    // Debug/automation test channel: directly sets g_viewer.isDragging
+    // (rendering/region/present queue walk the real drag gesture path —
+    // updateWindowHitRegion full-screen region during gesture /
+    // dx11SetInteractiveDrag present queue shrink / quick-exit exemption,
+    // the full chain). Real drags are driven by the physical
+    // GetAsyncKeyState level; automated tests cannot synthesize physical
+    // keys — this hook fills that gap. Any thread may call (direct
+    // write, same pattern as viewer_set_offset).
+    void (*viewer_set_dragging)(bool active);
+
+    // ---- v52: Synthetic drag cursor injection (#2946 round-2 forensics,
+    // append-only) ----
+    // The render-stage drag position instantaneous recompute (#2703)
+    // reads the physical GetCursorPos — a synthetic drag's offset would
+    // be re-anchored to the stationary cursor every frame. After
+    // activating the injected position, that recompute reads the
+    // injected coordinates instead (offset = dragOffX + injected cursor
+    // - dragStartX, same formula as a real drag);
+    // the activation edge (active && isDragging) initializes
+    // dragStart/dragOff (equivalent to a press edge).
+    // Usage: viewer_inject_cursor(x,y,true) to open -> set_dragging(true)
+    // -> high-frequency viewer_inject_cursor(x,y,true) to update the
+    // trajectory (every <0.5s paired with set_dragging(true) to fend off
+    // the watchdog) -> end with set_dragging(false) +
+    // inject_cursor(0,0,false). Main-thread semantics only (consumed by
+    // the render thread).
+    void (*viewer_inject_cursor)(float x, float y, bool active);
+
+    // ---- v53: RPC synthetic drag three-edge sequence (#2946 round-2
+    // forensics, append-only) ----
+    // With the keyboard/mouse ban the physical cursor cannot be moved:
+    // v50/v52 only cover the render-stage recompute; the input side
+    // (input_handler processMouse press/move edges + breakDisplayMode)
+    // was never exercised. This group of hooks queues the requests; the
+    // main thread consumes them every frame and calls the **same
+    // implementation** as real input (fccDragBeginAt/fccDragMoveTo) —
+    // the full chain (render recompute/region/present) is equivalent to
+    // a real drag.
+    // Usage: viewer_drag_press(x,y) -> high-frequency
+    // viewer_drag_move(x,y) (the trajectory is the cursor) ->
+    // viewer_drag_release(). Coordinates = physical screen pixels (same
+    // space as GetCursorPos).
+    void (*viewer_drag_press)(double x, double y);
+    void (*viewer_drag_move)(double x, double y);
+    void (*viewer_drag_release)(void);
 
 } FccHostApi;
 
@@ -1098,25 +1315,35 @@ typedef struct FccVideoPluginFuncs {
     int    (*audio_channels)(void* handle);
     void   (*set_audio_channels)(void* handle, const char* mode);
     void   (*audio_channel_mode)(void* handle, char* buf, int sz);
-    // #9640 两阶段init(尾部追加, 同包构建ABI一致): mpv_initialize 在GPU高负载
-    // 下可达18~30s, 原单阶段 init 主线程同步执行→tryCompletePendingVideo 单帧
-    // 卡死→窗口忙碌。begin(主线程快)+core后台+finish(主线程快)。可空指针
-    // (老路径/未支持时调用方回退同步 init)。
+    // #9640 two-phase init (tail-appended, ABI-consistent within the same
+    // package build): mpv_initialize can take 18~30s under heavy GPU load;
+    // the original single-phase init ran synchronously on the main thread
+    // -> tryCompletePendingVideo froze on a single frame -> window busy.
+    // begin (main thread, fast) + core on background + finish (main
+    // thread, fast). Nullable (the caller falls back to synchronous init
+    // on old paths / when unsupported).
     bool   (*init_begin)(void* handle, bool useDx11);
     bool   (*init_core_done)(void* handle);
     bool   (*init_core_failed)(void* handle);
     bool   (*init_finish)(void* handle);
-    // #9640: rc进行中挂起的加载(loadfile命令被rc_create的mpv内部锁阻塞,
-    // 挂起由主线程tryCompletePendingVideo轮询在rc完成后补发)
+    // #9640: load pending while rc is in progress (the loadfile command
+    // was blocked by rc_create's mpv internal lock; the pending load is
+    // re-issued by the main thread's tryCompletePendingVideo polling
+    // after rc completes)
     bool   (*has_pending_load)(void* handle);
     void   (*flush_pending_load)(void* handle);
-    // #9640续: 挂起路径校验与过期丢弃 — 补发前校验挂起路径仍为当前文件,
-    // 用户已切走时丢弃(补发旧文件=错画面闪烁)。可空指针(老表视为恒匹配)。
+    // #9640 follow-up: pending path validation and expiry discard —
+    // before re-issuing, verify the pending path is still the current
+    // file; discard if the user has switched away (re-issuing an old file
+    // = wrong-frame flicker). Nullable (old tables treated as always
+    // matching).
     bool   (*pending_load_matches)(void* handle, const char* path);
     void   (*drop_pending_load)(void* handle);
-    // (#2635) 装载请求在途(已受理未出首帧) — 宿主缩略图并发调度区分「主媒体
-    // 装载期(让路)」与「无主媒体(CLI --gen-thumb / 看图模式, 全速)」。可空指针
-    // (老表回退 false=按无装载处理, 宁可全速不可死锁)。
+    // (#2635) Load request in flight (accepted, no first frame yet) — the
+    // host's concurrent thumbnail scheduling distinguishes "main media
+    // loading (yield)" from "no main media (CLI --gen-thumb / image view
+    // mode, full speed)". Nullable (old tables fall back to false =
+    // treated as no load; prefer full speed over deadlock).
     bool   (*has_load_in_flight)(void* handle);
 } FccVideoPluginFuncs;
 
@@ -1204,15 +1431,21 @@ typedef struct FccFileFormatPluginFuncs {
     int (*page_count)(const char* path);
 
     // ---- Editable project bridge (v47) ----
-    // 通用编辑提供者协议(任何插件格式受益, 宿主零插件格式知识):
-    // 宿主编辑入口对非原生格式请求"可编辑工程", 插件产出 .fcc 工程文件路径;
-    // 宿主原生编辑该工程; 保存后宿主按工程 metadata 的 fcc_edit_source 键
-    // 调 save_back_to_source 把编辑结果写回原源文件。
-    // 返回值生命周期: make_edit_project 返回静态缓冲(宿主立即拷贝), NULL=不支持
+    // Generic edit provider protocol (any plugin format benefits; the
+    // host keeps zero plugin-format knowledge):
+    // the host's edit entry asks for an "editable project" for
+    // non-native formats; the plugin produces a .fcc project file path;
+    // the host natively edits that project; after saving, the host calls
+    // save_back_to_source per the project metadata's fcc_edit_source key
+    // to write the edit result back to the original source file.
+    // Return value lifetime: make_edit_project returns a static buffer
+    // (the host copies immediately), NULL = not supported
     const char* (*make_edit_project)(const char* source_path);
-    // source_path: 原源文件(即工程 metadata fcc_edit_source 的值)
-    // project_path: 编辑后的 .fcc 工程路径(插件从工程读全部写回参数)
-    // 返回 1=成功 0=失败
+    // source_path: the original source file (the value of the project
+    // metadata's fcc_edit_source)
+    // project_path: the edited .fcc project path (the plugin reads all
+    // write-back parameters from the project)
+    // Returns 1=success 0=failure
     int (*save_back_to_source)(const char* source_path, const char* project_path);
 } FccFileFormatPluginFuncs;
 
