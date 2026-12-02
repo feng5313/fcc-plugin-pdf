@@ -9,13 +9,9 @@
 
 namespace pdfvec {
 
-// PDFium 全局锁注入: pdf_plugin.cpp 初始化时传入自己的 s_pdfiumMutex
-// (宿主解码线程/翻页与转换互斥); 未注入时用模块内部默认锁(测试场景)
-void setPdfiumLock(std::mutex* m);
-// 当前生效锁(注入或默认) — writeback 模块共用
-std::mutex* pdfvecLock();
-// PDFium 懒初始化(extract 内部调用; 幂等)
-// markPdfiumInited(): pdf_plugin.cpp 已自行 InitLibrary 后标记, 避免重复
+// (#2971) PDFium 全局锁已废: 全部调用经 pdfengine 并行引擎(worker 池 +
+// doc/bytes 池, 见 pdf_pdfium_engine.h)。ensurePdfiumInit/markPdfiumInited
+// 保留生命周期符号(转发/空操作)。
 void ensurePdfiumInit();
 void markPdfiumInited();
 

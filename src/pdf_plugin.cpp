@@ -9,8 +9,8 @@
 //                          宿主 decodeViaPlugin 优先本函数, Explorer 缩略图链
 //                          FccThumb.dll → fcc.exe --gen-thumb 亦落到此处
 //   - extract_page/page_count/get_metadata: API 完整性实现(宿主按需调用)
-//   - 文档访问统一走 LazyPdf(#2965): FPDF_FILEACCESS 分块回调按需取字节,
-//     禁止整档读入内存 — 扫描版几十 MB 档的缩略图/页数只付结构+目标页代价
+//   - 文档访问统一走 pdfengine(#2971): 全档字节池(池 miss 才读盘) + 每 worker
+//     常驻 FPDF_DOCUMENT 复用(免每请求全文档重复解析), N worker 并行渲染
 //   - 多页翻页(#2933): 订阅宿主导航事件(FCC_EVENT_NAVIGATE) — "切换图片"
 //     (next/prev/page/first/last_image 键位/滚轮/按钮)优先在 PDF 文档内翻页,
 //     末页/首页放行宿主切下一/上一文件; 翻页渲染异步线程出图(#2941: 主线程
@@ -25,6 +25,7 @@
 #include "pdf_edit_bridge.h"
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
+#include "pdf_pdfium_engine.h"
 #include "pdf_version.h"
 #include "pdf_paths.h"
 
@@ -57,7 +58,8 @@ constexpr const char* kPdfiumVer = "160.0.8179.0";
 
 const FccHostApi* s_fccHost = nullptr;
 bool s_pdfiumInited = false;
-std::mutex s_pdfiumMutex;  // PDFium 非线程安全: 宿主解码池线程与主线程翻页全调用串行
+// (#2971) s_pdfiumMutex 全局锁废除: 全部 PDFium 调用经 pdfengine 并行引擎
+// (N worker 池 + 每 worker 私有 FPDF_DOCUMENT + 共享字节池; 见 pdf_pdfium_engine.h)
 
 // ---- 翻页状态 (仅主线程读写: update/keybind/ui 回调) ----
 std::string s_curSource;   // 当前打开的 PDF 路径 (空 = 非当前文件非 PDF)
@@ -96,93 +98,33 @@ PageResult s_pageResult;
 
 // ---------- 基础工具 ----------
 
-std::wstring utf8ToWide(const char* s) {
-    if (!s || !*s) return {};
-    return pdfpaths::pdfWideFromUtf8(std::string(s));
+// ---------- (#2971) 惰性文档加载废除 → pdfengine 字节池+常驻 doc ----------
+// 旧 LazyPdf(FPDF_FILEACCESS 分块读)每请求新建 FPDF_DOCUMENT; 现全档字节经
+// engine 字节池常驻(池 miss 才读盘), FPDF_DOCUMENT 按 worker 常驻复用
+// (Clean 不改 doc), 免除每请求全文档重复解析。
+
+uint8_t* renderDocPage(FPDF_DOCUMENT doc, int pageIndex, double dpi, int maxDim,
+                       int* outW, int* outH);
+
+// 单一"打开文件 → 载入文档 → 渲染目标页"入口(engine 常驻 doc)。失败返回
+// nullptr, 失败日志由 renderDocPage 内给出(readFailTag 仅文件级失败记日志)
+uint8_t* renderFilePage(const char* utf8Path, int pageIndex, double dpi, int maxDim,
+                        int* outW, int* outH, const char* readFailTag = nullptr) {
+    return pdfengine::runWithDoc(utf8Path, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) -> uint8_t* {
+            return renderDocPage(doc, pageIndex, dpi, maxDim, outW, outH);
+        });
 }
 
-// ---------- 惰性文档加载 (#2965: FPDF_FILEACCESS 分块读, 禁止整档入内存) ----------
-// PDFium 按结构需要取块(xref → 页树 → 目标页内容流/图像), 只有真正用到的字节
-// 进内存; 文件句柄必须存活到 FPDF_CloseDocument 之后, 故 RAII 封装同生命周期。
-// ⚠️ 调用方须已持 s_pdfiumMutex(PDFium 非线程安全, 取块回调也在锁内)。
-class LazyPdf {
-public:
-    LazyPdf() = default;
-    ~LazyPdf() { close(); }
-    LazyPdf(const LazyPdf&) = delete;
-    LazyPdf& operator=(const LazyPdf&) = delete;
-
-    // 文件级失败(不存在/空/超 4GB) → false(readFailTag 非空时记读取失败日志);
-    // 文档级失败(损坏/加密 PDF) → 恒记 err 日志(与旧 LoadMemDocument 同语义)
-    bool open(const char* utf8Path, const char* readFailTag = nullptr) {
-        close();
-        FILE* f = _wfopen(utf8ToWide(utf8Path).c_str(), L"rb");
-        if (!f) {
-            if (readFailTag && s_fccHost) s_fccHost->log("[pdf] %s: %s", readFailTag, utf8Path);
-            return false;
-        }
-        long long sz = 0;
-        if (_fseeki64(f, 0, SEEK_END) == 0) sz = _ftelli64(f);
-        _fseeki64(f, 0, SEEK_SET);
-        if (sz <= 0 || sz > (long long)UINT32_MAX) {   // m_FileLen 为 32 位
-            fclose(f);
-            if (s_fccHost) s_fccHost->log("[pdf] 文件长度无效(%lld B, 分块读偏移上限 4GB): %s",
-                                          sz, utf8Path);
-            return false;
-        }
-        m_file = f;
-        m_access.m_FileLen = (unsigned long)sz;
-        m_access.m_GetBlock = readBlock;
-        m_access.m_Param = this;
-        m_doc = FPDF_LoadCustomDocument(&m_access, nullptr);
-        if (!m_doc) {
-            if (s_fccHost) s_fccHost->log("[pdf] 文档打开失败 err=%lu (损坏或加密PDF): %s",
-                                          FPDF_GetLastError(), utf8Path);
-            fclose(m_file);
-            m_file = nullptr;
-        }
-        return m_doc != nullptr;
-    }
-
-    FPDF_DOCUMENT doc() const { return m_doc; }
-
-    void close() {
-        if (m_doc) { FPDF_CloseDocument(m_doc); m_doc = nullptr; }  // doc 先关(内部引用文件)
-        if (m_file) { fclose(m_file); m_file = nullptr; }
-    }
-
-private:
-    // PDFium 契约: 非 0 = 成功。返回实际读取字节数; 短读余部清零(输出确定)
-    static int readBlock(void* param, unsigned long position,
-                         unsigned char* pBuf, unsigned long size) {
-        auto* self = static_cast<LazyPdf*>(param);
-        if (!self->m_file || !pBuf || size == 0) return 0;
-        if (_fseeki64(self->m_file, (long long)position, SEEK_SET) != 0) return 0;
-        unsigned long got = 0;
-        while (got < size) {
-            const size_t n = fread(pBuf + got, 1, size - got, self->m_file);
-            if (n == 0) break;   // EOF 或读错误
-            got += (unsigned long)n;
-        }
-        if (got < size) memset(pBuf + got, 0, size - got);
-        return got > (unsigned long)INT32_MAX ? INT32_MAX : (int)got;
-    }
-
-    FILE* m_file = nullptr;
-    FPDF_FILEACCESS m_access = {};
-    FPDF_DOCUMENT m_doc = nullptr;
-};
-
-// ---------- PDFium 渲染 (调用方须已持 s_pdfiumMutex) ----------
-// maxDim > 0: 等比渲染使长边 <= maxDim, 且尺度不超过 dpi 等效(小页禁止放大超
-//             dpi 口径 — #2962: 宿主快路径 maxDim 可达 2048, 放大会白烧像素)
+// ---------- PDFium 渲染 (纯函数: doc → RGBA; 经 pdfengine worker 执行) ----------
 // maxDim <= 0: 按 dpi 渲染页面
 // 只加载/渲染 pageIndex 目标页。返回 malloc 分配的 RGBA 缓冲 (调用方 free),
-// 失败返回 nullptr; doc 由调用方(LazyPdf)负责关闭
+// 失败返回 nullptr; doc 由调用方(pdfengine)负责
 uint8_t* renderDocPage(FPDF_DOCUMENT doc, int pageIndex,
                        double dpi, int maxDim, int* outW, int* outH) {
     uint8_t* result = nullptr;
     FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
+    pdfengine::statAddPageLoad();
     if (page) {
         const double wPt = FPDF_GetPageWidth(page);   // 单位: point (1/72 inch)
         const double hPt = FPDF_GetPageHeight(page);
@@ -201,10 +143,11 @@ uint8_t* renderDocPage(FPDF_DOCUMENT doc, int pageIndex,
             if (h < 1) h = 1;
             if (w > kMaxPixels) w = kMaxPixels;
             if (h > kMaxPixels) h = kMaxPixels;
-            FPDF_BITMAP bmp = FPDFBitmap_Create(w, h, 0);  // BGRx 无 alpha
-            if (bmp) {
-                FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);  // PDF 透明区衬白底
-                FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, FPDF_ANNOT);
+                FPDF_BITMAP bmp = FPDFBitmap_Create(w, h, 0);  // BGRx 无 alpha
+                if (bmp) {
+                    FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);  // PDF 透明区衬白底
+                    FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, FPDF_ANNOT);
+                    pdfengine::statAddPageRender();
                 const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
                 const int stride = FPDFBitmap_GetStride(bmp);
                 uint8_t* dst = (uint8_t*)malloc((size_t)w * (size_t)h * 4);
@@ -241,14 +184,7 @@ uint8_t* renderDocPage(FPDF_DOCUMENT doc, int pageIndex,
     return result;
 }
 
-// 单一"打开文件 → 载入文档 → 渲染目标页"入口(惰性分块读)。失败返回 nullptr,
-// 失败日志已在 LazyPdf/renderDocPage 内给出(readFailTag 仅补文件级失败)
-uint8_t* renderFilePage(const char* utf8Path, int pageIndex, double dpi, int maxDim,
-                        int* outW, int* outH, const char* readFailTag = nullptr) {
-    LazyPdf pdf;
-    if (!pdf.open(utf8Path, readFailTag)) return nullptr;
-    return renderDocPage(pdf.doc(), pageIndex, dpi, maxDim, outW, outH);
-}
+// (renderFilePage 已上移至 renderDocPage 前的定义, 走 pdfengine)
 
 // ---------- 多页翻页 (主线程) ----------
 
@@ -259,13 +195,11 @@ void clearOverrideIfActive() {
     }
 }
 
-// 打开新 PDF 时取页数: 惰性载入只解析结构(xref/页树), 不加载也不渲染任何页
+// 打开新 PDF 时取页数: engine 常驻 doc 只解析结构(xref/页树), 不渲染任何页
 void loadPageCount(const char* path) {
     s_pageCount = 0;
-    std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-    LazyPdf pdf;
-    if (!pdf.open(path)) return;
-    s_pageCount = FPDF_GetPageCount(pdf.doc());
+    s_pageCount = pdfengine::runWithDoc(path, pdfengine::DocUse::Clean,
+        [](FPDF_DOCUMENT doc) { return FPDF_GetPageCount(doc); });
 }
 
 // 主线程: 投递页渲染任务(覆盖旧任务=连续翻页去抖), 立即返回
@@ -280,11 +214,10 @@ void requestPageRender(const std::string& path, int pageIndex) {
     s_pageCV.notify_one();
 }
 
-// 渲染线程: 取任务 → 持锁惰性载入并渲染目标页 → 结果入槽(过期即弃)
-// 全程不调用宿主显示类 API(set_display_override 仅主线程 update 收割);
-// log(dbgPrint) 为宿主多线程安全日志。锁序: s_taskMutex/s_resultMutex 各自
-// 独立短临界区, 持 s_pdfiumMutex 期间不获取二者 → 与 makeEditProject
-// (s_bridgeMutex→s_pdfiumMutex)、预载线程(仅 s_pdfiumMutex)无循环等待。
+// 渲染线程: 取任务 → 经 pdfengine 惰性载入并渲染目标页(engine 常驻 doc 并行)
+// → 结果入槽(过期即弃)。全程不调用宿主显示类 API(set_display_override 仅
+// 主线程 update 收割); log(dbgPrint) 为宿主多线程安全日志。锁序:
+// s_taskMutex/s_resultMutex 各自独立短临界区, engine 任务不持二者。
 void pageRenderThreadMain() {
     while (true) {
         PageTask task;
@@ -296,13 +229,9 @@ void pageRenderThreadMain() {
             s_pageTaskValid = false;
         }
         int w = 0, h = 0;
-        uint8_t* px = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-            px = renderFilePage(task.path.c_str(), task.page, kDecodeDpi, 0, &w, &h,
-                                "翻页读取文件失败");
-        }
-        {   // 文件已切换 → 丢弃(锁序固定: result 持有期不取 taskMutex 以外锁)
+        uint8_t* px = renderFilePage(task.path.c_str(), task.page, kDecodeDpi, 0, &w, &h,
+                                    "翻页读取文件失败");
+        {   // 文件已切换 → 丢弃
             std::lock_guard<std::mutex> lk(s_taskMutex);
             if (task.gen != s_taskGen) { free(px); continue; }
         }
@@ -468,7 +397,6 @@ bool ffDecodeImage(const char* path, uint8_t** outPixels,
     int page;
     splitPageKey(path, real, page);
     if (page < 0) page = 0;  // 无页键=物理条目=首页
-    std::lock_guard<std::mutex> lk(s_pdfiumMutex);
     uint8_t* px = renderFilePage(real.c_str(), page, kDecodeDpi, 0, outW, outH,
                                  "文件读取失败");
     if (!px) return false;
@@ -495,57 +423,54 @@ bool ffCreateThumbnail(const char* path, uint8_t** outPixels,
     int page;
     splitPageKey(path, real, page);
     if (page < 0) page = 0;  // 无页键条目缩略图=首页
-    std::lock_guard<std::mutex> lk(s_pdfiumMutex);   // 全程持锁(取块回调也在锁内)
     uint8_t* px = renderFilePage(real.c_str(), page, kDecodeDpi, maxDim, outW, outH);
     if (!px) return false;
     *outPixels = px;  // malloc 输出, 宿主经 free_pixels(ffFreePixels)释放
     return true;
 }
 
-// 元数据: 惰性载入(结构分块读) + 只加载首页取尺寸, 不做光栅化
+// 元数据: engine 常驻 doc(结构分块读) + 只加载首页取尺寸, 不做光栅化
 bool ffGetMetadata(const char* path, char* outBuf, int outBufSize) {
     if (!path || !outBuf || outBufSize <= 0) return false;
     outBuf[0] = '\0';
     std::string real;
     int pageIgnored;
     splitPageKey(path, real, pageIgnored);
-    std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-    LazyPdf pdf;
-    if (!pdf.open(real.c_str())) return false;
-    bool ok = false;
-    const int pages = FPDF_GetPageCount(pdf.doc());
-    FPDF_PAGE page = FPDF_LoadPage(pdf.doc(), 0);
-    if (page) {
-        const double w = FPDF_GetPageWidth(page);
-        const double h = FPDF_GetPageHeight(page);
-        snprintf(outBuf, (size_t)outBufSize,
-                 "{\"pages\":%d,\"widthPt\":%.1f,\"heightPt\":%.1f,\"dpi\":%.0f}",
-                 pages, w, h, kDecodeDpi);
-        FPDF_ClosePage(page);
-        ok = true;
-    }
-    return ok;  // LazyPdf 析构: 先 CloseDocument 再关文件
+    return pdfengine::runWithDoc(real, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
+            bool ok = false;
+            FPDF_PAGE page = FPDF_LoadPage(doc, 0);
+            pdfengine::statAddPageLoad();
+            if (page) {
+                const double w = FPDF_GetPageWidth(page);
+                const double h = FPDF_GetPageHeight(page);
+                snprintf(outBuf, (size_t)outBufSize,
+                         "{\"pages\":%d,\"widthPt\":%.1f,\"heightPt\":%.1f,\"dpi\":%.0f}",
+                         FPDF_GetPageCount(doc), w, h, kDecodeDpi);
+                FPDF_ClosePage(page);
+                ok = true;
+            }
+            return ok;
+        });
 }
 
-// 页数(宿主扫描期每个 PDF 调一次): 只解析结构(xref/页树), 不加载页不渲染
+// 页数(宿主扫描期每个 PDF 调一次): engine 常驻 doc 只解析结构(xref/页树),
+// 不加载页不渲染
 int ffPageCount(const char* path) {
     if (!path) return 0;
     if (s_fccHost) s_fccHost->log("[pdf][pg] ffPageCount called: %s", path);
     std::string real;
     int pageIgnored;
     splitPageKey(path, real, pageIgnored);
-    std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-    LazyPdf pdf;
-    if (!pdf.open(real.c_str())) return 0;
-    return FPDF_GetPageCount(pdf.doc());
+    return pdfengine::runWithDoc(real, pdfengine::DocUse::Clean,
+        [](FPDF_DOCUMENT doc) { return FPDF_GetPageCount(doc); });
 }
 
-// 指定页提取(看图/编辑入口): 惰性载入 + 只渲染该页, DPI/像素上限语义不变
+// 指定页提取(看图/编辑入口): engine 常驻 doc 只渲染该页, DPI/像素上限语义不变
 bool ffExtractPage(const char* path, int pageIndex,
                    uint8_t** outPixels, int* outW, int* outH) {
     if (!path || !outPixels || !outW || !outH || pageIndex < 0) return false;
     *outPixels = nullptr;
-    std::lock_guard<std::mutex> lk(s_pdfiumMutex);
     uint8_t* px = renderFilePage(path, pageIndex, kDecodeDpi, 0, outW, outH);
     if (!px) return false;
     *outPixels = px;
@@ -574,21 +499,14 @@ const FccFileFormatPluginFuncs kFileFormatFuncs = {
 bool pluginInit(const FccHostApi* host) {
     if (!host || host->version < FCC_PLUGIN_API_VERSION_MIN) return false;
     s_fccHost = host;
-    {
-        std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-        FPDF_InitLibrary();
-        s_pdfiumInited = true;
-    }
-    // (#2941) PDFium 统一互斥: 编辑提取(pdf_vector_extract/writeback 原先
-    // 用 pdfvec 内部独立锁)与渲染/预载解码共用 s_pdfiumMutex — 消除并发
-    // 调用非线程安全 PDFium 的数据竞争(内部状态损坏可致死循环卡死)。
-    // 加载期单线程写入, 后续只读。
-    pdfvec::setPdfiumLock(&s_pdfiumMutex);
-    pdfvec::markPdfiumInited();  // 上方已 Init, 防 ensurePdfiumInit 重复初始化
+    // (#2971) PDFium 初始化+worker 池启动统一归 pdfengine(FPDF_InitLibrary
+    // 在 worker 启动前主线程完成; 解码/预载/翻页/提取/stratum 全部经 engine
+    // 并行派发, 废除旧全局串行锁)
+    pdfengine::ensureEngine();
+    s_pdfiumInited = true;
 
     // (#2941) 异步页渲染线程: 102 导航回调/翻页动作只投任务, 主线程 update
-    // 收割推送 — 主线程不再同步等 s_pdfiumMutex(预载线程持锁渲染风暴时
-    // 主线程锁饥饿冻结: 拖动/换页/编辑全无响应)。
+    // 收割推送 — 主线程不等待渲染(渲染在 engine worker 上并行)。
     s_pageThread = std::thread(pageRenderThreadMain);
     if (host->register_format(".pdf", 3)) {  // category 3 = document/archive
         // (#2929 风主指示) 注册成功后插件自身负责系统级集成:
@@ -642,8 +560,8 @@ bool pluginInit(const FccHostApi* host) {
 }
 
 void pluginShutdown() {
-    // 先停渲染线程(可能正等 s_pdfiumMutex — 预载持锁者终将释放, 无死锁),
-    // 再清 override 与 PDFium 库
+    // 先停渲染线程(可能正等 engine 任务返回 — engine 任务终将完成, 无死锁),
+    // 再清 override, 最后停 engine(join 全部 worker + FPDF_DestroyLibrary)
     {
         std::lock_guard<std::mutex> lk(s_taskMutex);
         s_pageStop = true;
@@ -656,13 +574,8 @@ void pluginShutdown() {
     s_curPage = 0;
     s_logicalPage.store(0);
     s_pageCount = 0;
-    {
-        std::lock_guard<std::mutex> lk(s_pdfiumMutex);
-        if (s_pdfiumInited) {
-            FPDF_DestroyLibrary();
-            s_pdfiumInited = false;
-        }
-    }
+    pdfengine::shutdownEngine();
+    s_pdfiumInited = false;
     if (s_fccHost) s_fccHost->log("[pdf] fcc_pdf_plugin v%s shutdown",
                                   PDF_PLUGIN_VERSION_STR);
     s_fccHost = nullptr;

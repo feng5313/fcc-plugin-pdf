@@ -18,6 +18,7 @@
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
 #include "pdf_writeback.h"
+#include "pdf_pdfium_engine.h"
 #include "pdf_paths.h"
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,9 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <map>
+#include <future>
+#include <functional>
 #include <algorithm>
 #include <filesystem>
 #ifdef _WIN32
@@ -33,8 +37,43 @@
 
 namespace pdfbridge {
 
+// (#2971) 大锁 s_bridgeMutex 废除: 仅剩 setCurrentPage/currentPage 的
+// s_curPage 小临界区(下方独立锁); makeEditProject 各分支(#bs/#bg/#pgN/#thN/
+// 主工程)并发安全 — 渲染经 pdfengine worker 池, 落盘各写独立路径,
+// sidecar 并发写由 s_sidecarMutex 串行, 同 key 并发请求由 singleflight 去重。
 static std::mutex s_bridgeMutex;
+static std::mutex s_sidecarMutex;   // (#2971) 主工程 sidecar 读改写串行(#pgN 并发)
 static int s_curPage = 0;
+
+// (#2971) singleflight: 并发同 key 请求去重(先到者执行 fn, 后到者等结果拿同
+// 一路径串)。key=输出文件路径; fn 返回路径串(""=失败, 失败不缓存允许重试)。
+// 磁盘幂等缓存兜底后续同请求(命中=只解码不重渲)。
+static std::string singleflightRun(const std::string& key,
+                                   const std::function<std::string()>& fn) {
+    static std::mutex s_flMutex;
+    static std::map<std::string, std::shared_future<std::string>> s_flights;
+    std::shared_future<std::string> fut;
+    std::shared_ptr<std::promise<std::string>> pr;
+    {
+        std::lock_guard<std::mutex> lk(s_flMutex);
+        auto it = s_flights.find(key);
+        if (it != s_flights.end()) {
+            fut = it->second;   // follower: 等 leader 结果
+        } else {
+            pr = std::make_shared<std::promise<std::string>>();
+            fut = pr->get_future().share();
+            s_flights.emplace(key, fut);   // leader
+        }
+    }
+    if (!pr) return fut.get();   // follower
+    const std::string r = fn();   // leader 锁外执行(渲染+落盘)
+    pr->set_value(r);
+    {
+        std::lock_guard<std::mutex> lk(s_flMutex);
+        s_flights.erase(key);   // 完成摘除(成功失败都摘; 失败不缓存)
+    }
+    return r;
+}
 
 void setCurrentPage(int page) {
     std::lock_guard<std::mutex> lk(s_bridgeMutex);
@@ -171,6 +210,8 @@ static std::string jsonPath(const std::string& p) {
 // (#2955 宿主语义: 该层无未偏离对象)。画布基准 = 主工程画布(与 #pgN 同口径;
 // 无主工程 → 0 = 该页自身画布兜底)。缓存名含 keep 集合签名(排序去重后
 // FNV-1a, 集合语义 "1,3"与"3,1"同缓存); 幂等同 #bg(产物 ≥ 源 mtime)。
+// (#2971) 渲染经 pdfengine(Destructive: 删对象改 doc 用后即弃) + singleflight
+// 并发同请求去重 + 渲染计数上报(免重复渲染审计: 命中=只解码不重渲)。
 static const char* serveStratum(const std::string& realPath, int page,
                                 const std::vector<int>& keep) {
     if (realPath.empty() || page < 0) return nullptr;   // keep 空集=全透明层(合法)
@@ -189,48 +230,58 @@ static const char* serveStratum(const std::string& realPath, int page,
     auto out = cache / pdfpaths::pdfFsPathFromUtf8(
             pdfpaths::pdfFsPathToUtf8(src.stem()) + "_p" + std::to_string(page) + tag);
     const std::string outU8 = pdfpaths::pdfFsPathToUtf8(out);
-    // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中, 不重渲染)
-    if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src)) {
-        fprintf(stderr, "[pdf-bridge] #bs%d 命中缓存: %s\n", page, outU8.c_str());
-        return setBuf(outU8);
-    }
-    // 画布基准 = 主工程画布(宿主逐层铺同一画布, 尺寸不一致会错位; 与 #pgN 兜底
-    // 一致: 主工程未建 → 0 = renderPageStratum 内取该页自身画布)
-    int canvasW = 0, canvasH = 0;
-    {
-        auto projMain = mainProjectPathFor(src);
-        pdffcc::FccProjectIn in;
-        if (!projMain.empty() &&
-                pdffcc::loadFccProjectCurves(pdfpaths::pdfFsPathToUtf8(projMain), in)) {
-            canvasW = in.canvasW;
-            canvasH = in.canvasH;
+    const std::string r = singleflightRun(outU8, [&]() -> std::string {
+        // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中, 不重渲染)
+        if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src)) {
+            pdfengine::statAddDiskCache(true);
+            pdfengine::statLog("bs-cache-hit");
+            fprintf(stderr, "[pdf-bridge] #bs%d 命中缓存: %s\n", page, outU8.c_str());
+            return outU8;
         }
-    }
-    pdfvec::PageBg st;
-    if (!pdfvec::renderPageStratum(realPath, page, sk, canvasW, canvasH, kEditDpi, st)) {
-        fprintf(stderr, "[pdf-bridge] #bs%d stratum渲染失败: %s keep=%d\n",
-                page, realPath.c_str(), (int)sk.size());
-        return nullptr;
-    }
-    std::string png = pdffcc::encodePngRgba(st.rgba, st.w, st.h);
-    if (png.empty()) {
-        fprintf(stderr, "[pdf-bridge] #bs PNG编码空: p%d %dx%d rgba=%zu\n",
-                page, st.w, st.h, st.rgba.size());
-        return nullptr;
-    }
-    if (!writeFileLocal(out, png)) {
-        fprintf(stderr, "[pdf-bridge] #bs 落盘失败: %s (%zu bytes)\n",
-                outU8.c_str(), png.size());
-        return nullptr;
-    }
-    fprintf(stderr, "[pdf-bridge] #bs%d stratum: %s (%dx%d keep=%d)\n",
-            page, outU8.c_str(), st.w, st.h, (int)sk.size());
-    return setBuf(outU8);
+        pdfengine::statAddDiskCache(false);
+        // 画布基准 = 主工程画布(宿主逐层铺同一画布, 尺寸不一致会错位; 与 #pgN 兜底
+        // 一致: 主工程未建 → 0 = renderPageStratum 内取该页自身画布)
+        int canvasW = 0, canvasH = 0;
+        {
+            auto projMain = mainProjectPathFor(src);
+            pdffcc::FccProjectIn in;
+            if (!projMain.empty() &&
+                    pdffcc::loadFccProjectCurves(pdfpaths::pdfFsPathToUtf8(projMain), in)) {
+                canvasW = in.canvasW;
+                canvasH = in.canvasH;
+            }
+        }
+        pdfvec::PageBg st;
+        if (!pdfvec::renderPageStratum(realPath, page, sk, canvasW, canvasH, kEditDpi, st)) {
+            fprintf(stderr, "[pdf-bridge] #bs%d stratum渲染失败: %s keep=%d\n",
+                    page, realPath.c_str(), (int)sk.size());
+            return {};
+        }
+        std::string png = pdffcc::encodePngRgba(st.rgba, st.w, st.h);
+        if (png.empty()) {
+            fprintf(stderr, "[pdf-bridge] #bs PNG编码空: p%d %dx%d rgba=%zu\n",
+                    page, st.w, st.h, st.rgba.size());
+            return {};
+        }
+        pdfengine::statAddPng(png.size());
+        if (!writeFileLocal(out, png)) {
+            fprintf(stderr, "[pdf-bridge] #bs 落盘失败: %s (%zu bytes)\n",
+                    outU8.c_str(), png.size());
+            return {};
+        }
+        pdfengine::statLog("bs-render");
+        fprintf(stderr, "[pdf-bridge] #bs%d stratum: %s (%dx%d keep=%d)\n",
+                page, outU8.c_str(), st.w, st.h, (int)sk.size());
+        return outU8;
+    });
+    return r.empty() ? nullptr : setBuf(r);
 }
 
 // (#2960) "#pgN": 增量提取该页图层对象 → 片段 .fcc(画布=主工程画布),
 // 并把该页写回基线并入主工程 sidecar(宿主保存时原样嵌入 metadata.json)。
 // 幂等: 片段存在且不早于 PDF mtime → 直返(不重复解析; sidecar 已含基线)。
+// (#2971) 提取经 pdfengine(Clean 复用常驻 doc) + singleflight 同请求去重 +
+// sidecar 读改写串行(多页 #pgN 并发) + 磁盘缓存计数上报。
 static const char* servePageFragment(const std::string& realPath, int page) {
     if (realPath.empty() || page < 0) return nullptr;
     std::filesystem::path src = pdfpaths::pdfFsPathFromUtf8(realPath);
@@ -245,73 +296,85 @@ static const char* servePageFragment(const std::string& realPath, int page) {
             pdfpaths::pdfFsPathToUtf8(src.stem()) + "_pg" + std::to_string(page) + ".fcc");
     const std::string fragU8 = pdfpaths::pdfFsPathToUtf8(frag);
 
-    // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中)
-    if (std::filesystem::exists(frag) && mtimeOf(frag) >= mtimeOf(src)) {
-        fprintf(stderr, "[pdf-bridge] #pg%d 命中缓存: %s\n", page, fragU8.c_str());
-        return setBuf(fragU8);
-    }
-
-    // 画布基准 = 主工程画布(宿主逐层铺到同一画布, 尺寸不一致会错位);
-    // 主工程未建 → 该页自身画布(#pgN 通常在进编辑后请求, 此路径为兜底)
-    int canvasW = 0, canvasH = 0;
-    {
-        pdffcc::FccProjectIn in;
-        if (pdffcc::loadFccProjectCurves(projMainU8, in)) {
-            canvasW = in.canvasW;
-            canvasH = in.canvasH;
+    const std::string r = singleflightRun(fragU8, [&]() -> std::string {
+        // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中)
+        if (std::filesystem::exists(frag) && mtimeOf(frag) >= mtimeOf(src)) {
+            pdfengine::statAddDiskCache(true);
+            pdfengine::statLog("pg-cache-hit");
+            fprintf(stderr, "[pdf-bridge] #pg%d 命中缓存: %s\n", page, fragU8.c_str());
+            return fragU8;
         }
-    }
+        pdfengine::statAddDiskCache(false);
+        // 画布基准 = 主工程画布(宿主逐层铺到同一画布, 尺寸不一致会错位);
+        // 主工程未建 → 该页自身画布(#pgN 通常在进编辑后请求, 此路径为兜底)
+        // canvas 读与 sidecar 写各自短临界区(sidecar 锁), 重提取在锁外并行
+        int canvasW = 0, canvasH = 0;
+        {
+            std::lock_guard<std::mutex> lk(s_sidecarMutex);
+            pdffcc::FccProjectIn in;
+            if (pdffcc::loadFccProjectCurves(projMainU8, in)) {
+                canvasW = in.canvasW;
+                canvasH = in.canvasH;
+            }
+        }
 
-    pdfvec::ExtractOptions opt;
-    opt.dpi = kEditDpi;
-    pdffcc::FccProject fragProj;
-    pdfvec::PageBaselines base;
-    pdfvec::ExtractStats st;
-    if (!pdfvec::extractPdfPageFragment(realPath, page, canvasW, canvasH,
-                                        fragProj, base, opt, &st)) {
-        fprintf(stderr, "[pdf-bridge] #pg%d 增量提取失败: %s\n", page, realPath.c_str());
-        return nullptr;
-    }
+        pdfvec::ExtractOptions opt;
+        opt.dpi = kEditDpi;
+        pdffcc::FccProject fragProj;
+        pdfvec::PageBaselines base;
+        pdfvec::ExtractStats st;
+        if (!pdfvec::extractPdfPageFragment(realPath, page, canvasW, canvasH,
+                                            fragProj, base, opt, &st)) {
+            fprintf(stderr, "[pdf-bridge] #pg%d 增量提取失败: %s\n", page, realPath.c_str());
+            return {};
+        }
 
-    // 片段 metadata(诊断用; 基线串格式与全量提取逐页条目同口径)
-    const std::string ps = std::to_string(page);
-    fragProj.metadataJson = "{\"fcc_edit_source\":\"" + jsonPath(realPath) +
-        "\",\"pdf_page\":" + ps +
-        ",\"pdf_dpi\":" + std::to_string((int)(kEditDpi + 0.5)) +
-        ",\"pdf_fragment\":1" +
-        ",\"pdf_page_sigs\":\"" + ps + ":" + pdffcc::sigToHex(base.pageSig) + "\"" +
-        ",\"pdf_obj_sigs\":\"" + ps + ":" + base.objSigs + "\"" +
-        ",\"pdf_img_sigs\":\"" + ps + ":" + base.imgSigs + "\"" +
-        ",\"pdf_text_sigs\":\"" +
-            (base.textSigs.empty() ? "" : ps + ":" + base.textSigs) + "\"}";
+        // 片段 metadata(诊断用; 基线串格式与全量提取逐页条目同口径)
+        const std::string ps = std::to_string(page);
+        fragProj.metadataJson = "{\"fcc_edit_source\":\"" + jsonPath(realPath) +
+            "\",\"pdf_page\":" + ps +
+            ",\"pdf_dpi\":" + std::to_string((int)(kEditDpi + 0.5)) +
+            ",\"pdf_fragment\":1" +
+            ",\"pdf_page_sigs\":\"" + ps + ":" + pdffcc::sigToHex(base.pageSig) + "\"" +
+            ",\"pdf_obj_sigs\":\"" + ps + ":" + base.objSigs + "\"" +
+            ",\"pdf_img_sigs\":\"" + ps + ":" + base.imgSigs + "\"" +
+            ",\"pdf_text_sigs\":\"" +
+                (base.textSigs.empty() ? "" : ps + ":" + base.textSigs) + "\"}";
 
-    if (!pdffcc::saveFccProject(fragU8, fragProj)) {
-        fprintf(stderr, "[pdf-bridge] #pg%d 片段落盘失败: %s\n", page, fragU8.c_str());
-        return nullptr;
-    }
+        if (!pdffcc::saveFccProject(fragU8, fragProj)) {
+            fprintf(stderr, "[pdf-bridge] #pg%d 片段落盘失败: %s\n", page, fragU8.c_str());
+            return {};
+        }
 
-    // 该页基线并入主工程 sidecar(写回未编辑判定/对象捕获依据; obj/img 恒有条目,
-    // text 无 run → 删除该页条目)
-    if (std::filesystem::exists(projMain)) {
-        const std::string psig = pdffcc::sigToHex(base.pageSig);
-        pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_page_sigs", page, &psig);
-        pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_obj_sigs", page, &base.objSigs);
-        pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_img_sigs", page, &base.imgSigs);
-        pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_text_sigs", page,
-                                       base.textSigs.empty() ? nullptr : &base.textSigs);
-    } else {
-        fprintf(stderr, "[pdf-bridge] #pg%d 主工程未建(基线未并入 sidecar): %s\n",
-                page, projMainU8.c_str());
-    }
-    fprintf(stderr, "[pdf-bridge] #pg%d 片段: %s layers=%d canvas=%dx%d "
-                    "(fill=%d stroke=%d img=%d text=%d)\n",
-            page, fragU8.c_str(), (int)fragProj.layers.size(),
-            fragProj.canvasW, fragProj.canvasH, st.curvesFill, st.curvesStroke,
-            st.imagesExtracted, (int)(base.textSigs.empty() ? 0 : 1));
-    return setBuf(fragU8);
+        // 该页基线并入主工程 sidecar(写回未编辑判定/对象捕获依据; obj/img 恒有
+        // 条目, text 无 run → 删除该页条目); sidecar 读改写锁内串行(#pgN 并发)
+        {
+            std::lock_guard<std::mutex> lk(s_sidecarMutex);
+            if (std::filesystem::exists(projMain)) {
+                const std::string psig = pdffcc::sigToHex(base.pageSig);
+                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_page_sigs", page, &psig);
+                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_obj_sigs", page, &base.objSigs);
+                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_img_sigs", page, &base.imgSigs);
+                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_text_sigs", page,
+                                              base.textSigs.empty() ? nullptr : &base.textSigs);
+            } else {
+                fprintf(stderr, "[pdf-bridge] #pg%d 主工程未建(基线未并入 sidecar): %s\n",
+                        page, projMainU8.c_str());
+            }
+        }
+        pdfengine::statLog("pg-fragment");
+        fprintf(stderr, "[pdf-bridge] #pg%d 片段: %s layers=%d canvas=%dx%d "
+                        "(fill=%d stroke=%d img=%d text=%d)\n",
+                page, fragU8.c_str(), (int)fragProj.layers.size(),
+                fragProj.canvasW, fragProj.canvasH, st.curvesFill, st.curvesStroke,
+                st.imagesExtracted, (int)(base.textSigs.empty() ? 0 : 1));
+        return fragU8;
+    });
+    return r.empty() ? nullptr : setBuf(r);
 }
 
 // (#2960) "#thN[:maxDim]": 单页缩略图 PNG(等比长边<=maxDim, 默认 256)
+// (#2971) engine(Clean 复用) + singleflight + 缓存计数
 static const char* serveThumbnail(const std::string& realPath, int page, int maxDim) {
     if (realPath.empty() || page < 0) return nullptr;
     if (maxDim <= 0) maxDim = kThumbDefaultMaxDim;
@@ -323,26 +386,33 @@ static const char* serveThumbnail(const std::string& realPath, int page, int max
             pdfpaths::pdfFsPathToUtf8(src.stem()) + "_p" + std::to_string(page) +
             "_th" + std::to_string(maxDim) + ".png");
     const std::string outU8 = pdfpaths::pdfFsPathToUtf8(out);
-    // 幂等缓存: 缩略图不早于 PDF mtime → 直返
-    if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src))
-        return setBuf(outU8);
-
-    std::vector<uint8_t> rgba;
-    int w = 0, h = 0;
-    if (!pdfvec::renderPageThumbnail(realPath, page, maxDim, rgba, w, h)) {
-        fprintf(stderr, "[pdf-bridge] #th%d 缩略图渲染失败: %s\n", page, realPath.c_str());
-        return nullptr;
-    }
-    std::string png = pdffcc::encodePngRgba(rgba, w, h);
-    if (png.empty() || !writeFileLocal(out, png)) return nullptr;
-    fprintf(stderr, "[pdf-bridge] #th%d 缩略图: %s (%dx%d)\n",
-            page, outU8.c_str(), w, h);
-    return setBuf(outU8);
+    const std::string r = singleflightRun(outU8, [&]() -> std::string {
+        // 幂等缓存: 缩略图不早于 PDF mtime → 直返
+        if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src)) {
+            pdfengine::statAddDiskCache(true);
+            return outU8;
+        }
+        pdfengine::statAddDiskCache(false);
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!pdfvec::renderPageThumbnail(realPath, page, maxDim, rgba, w, h)) {
+            fprintf(stderr, "[pdf-bridge] #th%d 缩略图渲染失败: %s\n", page, realPath.c_str());
+            return {};
+        }
+        std::string png = pdffcc::encodePngRgba(rgba, w, h);
+        if (png.empty() || !writeFileLocal(out, png)) return {};
+        pdfengine::statAddPng(png.size());
+        fprintf(stderr, "[pdf-bridge] #th%d 缩略图: %s (%dx%d)\n",
+                page, outU8.c_str(), w, h);
+        return outU8;
+    });
+    return r.empty() ? nullptr : setBuf(r);
 }
 
 const char* makeEditProject(const char* sourcePath) {
     if (!sourcePath || !*sourcePath) return nullptr;
-    std::lock_guard<std::mutex> lk(s_bridgeMutex);
+    // (#2971) 大锁废除: 各分支并发安全(engine 渲染/singleflight 去重/sidecar
+    // 短锁); s_projectBuf 为 thread_local(宿主多线程并发调用安全)
     s_projectBuf[0] = '\0';
 
     // 后缀分派: 最后一个 '#' 之后为 token(宿主可叠加 "src#p3#bg1" 形态 →
@@ -395,19 +465,6 @@ const char* makeEditProject(const char* sourcePath) {
                     token.c_str(), real.c_str(), bgPage);
             return nullptr;
         }
-        pdfvec::PageBg bg;
-        if (!pdfvec::renderPageBackgroundOnly(real, bgPage, kEditDpi, bg, removeAllText,
-                                              rmMode ? &rmObjs : nullptr)) {
-            fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败%s: %s p%d\n",
-                    (removeAllText || rmMode) ? "(去文字)" : "", real.c_str(), bgPage);
-            return nullptr;
-        }
-        std::string png = pdffcc::encodePngRgba(bg.rgba, bg.w, bg.h);
-        if (png.empty()) {
-            fprintf(stderr, "[pdf-bridge] #bg PNG编码空: p%d %dx%d rgba=%zu\n",
-                    bgPage, bg.w, bg.h, bg.rgba.size());
-            return nullptr;
-        }
         std::filesystem::path src = pdfpaths::pdfFsPathFromUtf8(real);
         bool okDir = false;
         auto cache = cacheDirFor(src, &okDir);
@@ -418,12 +475,38 @@ const char* makeEditProject(const char* sourcePath) {
         auto out = cache / pdfpaths::pdfFsPathFromUtf8(
                 pdfpaths::pdfFsPathToUtf8(src.stem()) + "_p" + std::to_string(bgPage) + tag);
         const std::string outU8 = pdfpaths::pdfFsPathToUtf8(out);
-        if (!writeFileLocal(out, png)) {
-            fprintf(stderr, "[pdf-bridge] #bg 落盘失败: %s (%zu bytes)\n",
-                    outU8.c_str(), png.size());
-            return nullptr;
-        }
-        return setBuf(outU8);
+        // (#2971 #15120 免重复渲染) #bg 补磁盘幂等缓存(与 #bs/#th 同口径: 产物
+        // ≥ 源 mtime → 直返不重渲; 写回后 mtime 变自动失效) + singleflight 并发
+        // 同请求去重 + 渲染计数上报
+        const std::string r = singleflightRun(outU8, [&]() -> std::string {
+            if (std::filesystem::exists(out) && mtimeOf(out) >= mtimeOf(src)) {
+                pdfengine::statAddDiskCache(true);
+                pdfengine::statLog("bg-cache-hit");
+                return outU8;
+            }
+            pdfengine::statAddDiskCache(false);
+            pdfvec::PageBg bg;
+            if (!pdfvec::renderPageBackgroundOnly(real, bgPage, kEditDpi, bg, removeAllText,
+                                                  rmMode ? &rmObjs : nullptr)) {
+                fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败%s: %s p%d\n",
+                        (removeAllText || rmMode) ? "(去文字)" : "", real.c_str(), bgPage);
+                return {};
+            }
+            std::string png = pdffcc::encodePngRgba(bg.rgba, bg.w, bg.h);
+            if (png.empty()) {
+                fprintf(stderr, "[pdf-bridge] #bg PNG编码空: p%d %dx%d rgba=%zu\n",
+                        bgPage, bg.w, bg.h, bg.rgba.size());
+                return {};
+            }
+            pdfengine::statAddPng(png.size());
+            if (!writeFileLocal(out, png)) {
+                fprintf(stderr, "[pdf-bridge] #bg 落盘失败: %s (%zu bytes)\n",
+                        outU8.c_str(), png.size());
+                return {};
+            }
+            return outU8;
+        });
+        return r.empty() ? nullptr : setBuf(r);
     }
 
     // ---- #pgN — 增量提取单页图层片段(#2960) ----
@@ -479,6 +562,8 @@ const char* makeEditProject(const char* sourcePath) {
     if (proj.empty()) return nullptr;
     const std::string projU8 = pdfpaths::pdfFsPathToUtf8(proj);
 
+    // (#2971) singleflight: 并发 enter 同工程去重(提取+落盘只做一次)
+    const std::string r = singleflightRun(projU8, [&]() -> std::string {
     // 兼容(#2960): 既有工程已含多页图层(旧全量工程 / #pgN 增量合并过) →
     // 不重提取(懒初始化会把其他页图层冲掉), 直返既有路径。
     {
@@ -491,7 +576,7 @@ const char* makeEditProject(const char* sourcePath) {
             if (pages.size() > 1) {
                 fprintf(stderr, "[pdf-bridge] 既有全量/多页工程, 跳过重提取: %s pages=%d\n",
                         projU8.c_str(), (int)pages.size());
-                return setBuf(projU8);
+                return projU8;
             }
         }
     }
@@ -503,18 +588,20 @@ const char* makeEditProject(const char* sourcePath) {
     if (!pdfvec::extractPdfLazy(real, entryPage, projData, opt, &stats)) {
         fprintf(stderr, "[pdf-bridge] 入口页懒提取失败: %s entry=%d\n",
                 real.c_str(), entryPage);
-        return nullptr;
+        return {};
     }
     if (!pdffcc::saveFccProject(projU8, projData)) {
         fprintf(stderr, "[pdf-bridge] 工程落盘失败: %s\n", projU8.c_str());
-        return nullptr;
+        return {};
     }
     fprintf(stderr, "[pdf-bridge] 编辑工程(懒·仅入口页): %s entry=P%d layers=%d "
                     "(fill=%d stroke=%d img=%d removed=%d)\n",
             projU8.c_str(), entryPage + 1, (int)projData.layers.size(),
             stats.curvesFill, stats.curvesStroke, stats.imagesExtracted,
             stats.pathsRemoved);
-    return setBuf(projU8);
+    return projU8;
+    });
+    return r.empty() ? nullptr : setBuf(r);
 }
 
 int saveBackToSource(const char* sourcePath, const char* projectPath) {

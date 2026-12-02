@@ -4,6 +4,7 @@
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
 #include "pdf_text_extract.h"   // (#2947) 文本层提取
+#include "pdf_pdfium_engine.h"  // (#2971) 并行渲染引擎
 #include "pdf_paths.h"
 #include <cstdio>
 #include <cstring>
@@ -25,20 +26,14 @@
 
 namespace pdfvec {
 
-// PDFium 全局锁(默认内部锁; pdf_plugin.cpp 注入统一锁)
-static std::mutex s_defaultLock;
-static std::mutex* s_lock = &s_defaultLock;
-void setPdfiumLock(std::mutex* m) { s_lock = m ? m : &s_defaultLock; }
-std::mutex* pdfvecLock() { return s_lock; }
+// (#2971) PDFium 全局锁与懒初始化废除 — 全部 PDFium 调用经 pdfengine
+// (N worker 并行 + doc/bytes 池复用; 见 pdf_pdfium_engine.h)。旧接口
+// markPdfiumInited 保留空实现(插件生命周期符号兼容), pdfvecLock 删除
+// (调用点已全改)。
+void ensurePdfiumInit() { pdfengine::ensureEngine(); }
+void markPdfiumInited() {}   // engine 拥有 FPDF_InitLibrary; 空操作
 // (#2960) 缩略图单边像素上限(异常 maxDim 防内存爆)
 constexpr int kThumbMaxPixels = 2048;
-
-// PDFium 懒初始化
-static bool s_pdfiumInitedLocal = false;
-void ensurePdfiumInit() {
-    if (!s_pdfiumInitedLocal) { FPDF_InitLibrary(); s_pdfiumInitedLocal = true; }
-}
-void markPdfiumInited() { s_pdfiumInitedLocal = true; }
 
 namespace {
 
@@ -243,21 +238,7 @@ void buildCurve(const SubPath& sp, pdffcc::FccCurve& c, double wPt, double hPt) 
 
 } // namespace
 
-// ------------------------------------------------ PDF 字节载入(调用方自行持锁)
-static bool loadPdfBytes(const std::string& pdfPath, std::vector<uint8_t>& out) {
-    FILE* f = nullptr;
-#ifdef _WIN32
-    f = _wfopen(pdfpaths::pdfWideFromUtf8(pdfPath).c_str(), L"rb");
-#else
-    f = fopen(pdfPath.c_str(), "rb");
-#endif
-    if (!f) return false;
-    char buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
-    fclose(f);
-    return !out.empty();
-}
+// (#2971) loadPdfBytes 废除: 文档字节读取由 pdfengine 字节池统一(池 miss 才读盘)
 
 // ------------------------------------------------ (#2944) 提取/写回共用内部接口
 // FORM 是否只含 PATH(递归; 全 PATH → 整体可提取重建, 含其他类型 → 留背景)
@@ -470,21 +451,22 @@ void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
     walk(obj, Mat());
 }
 
-// 惰性背景渲染(#2952 单一显示谓词状态机): 私有 doc(不触碰磁盘文件)。
-// rmObjs=nullptr && removeAllText=false → 完整整页渲染(与看图 decode 完全同源);
-// rmObjs → 仅删指定顶层 TEXT 对象(文本编辑会话逐项去文字); removeAllText → 删全部。
+// 惰性背景渲染(#2952 单一显示谓词状态机): engine 常驻 doc(#2971)。
+// rmObjs=nullptr && removeAllText=false → 完整整页渲染(不改 doc, 与看图 decode
+// 完全同源, Clean 复用); rmObjs → 仅删指定顶层 TEXT 对象(文本编辑会话逐项去
+// 文字); removeAllText → 删全部(Destructive: 改 doc 页字典 → 用后即弃)。
 bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
                                double dpi, PageBg& out, bool removeAllText,
                                const std::vector<int>* rmObjs) {
+    pdfengine::statAddBg();
     out = PageBg();
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
+    const bool destructive = (rmObjs != nullptr) || removeAllText;
+    return pdfengine::runWithDoc(
+        pdfPath, destructive ? pdfengine::DocUse::Destructive : pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
     FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
-    if (!page) { FPDF_CloseDocument(doc); return false; }
+    pdfengine::statAddPageLoad();
+    if (!page) return false;
     bool ok = false;
     do {
         const double wPt = FPDF_GetPageWidth(page);
@@ -525,6 +507,7 @@ bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
         // 且 premul RT 空白回读成黑=画面发暗 #2952 ghost 实测 墨迹201%/空白 148↔201)
         FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0xFFFFFFFF);
         FPDF_RenderPageBitmap(bmp, page, 0, 0, cw, ch, 0, FPDF_ANNOT);
+        pdfengine::statAddPageRender();
         const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
         const int stride = FPDFBitmap_GetStride(bmp);
         out.w = cw; out.h = ch; out.wPt = wPt; out.hPt = hPt;
@@ -543,25 +526,25 @@ bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
         ok = true;
     } while (false);
     FPDF_ClosePage(page);
-    FPDF_CloseDocument(doc);
     return ok;
+        });   // runWithDoc lambda end
 }
 
 // (#2966 分层stratum渲染): keep=保留顶层对象序集合, 删其余全部对象 → 透明底
 // BGRA 渲染。见 pdf_vec_internal.h 接口注释(协议语义/画布口径/失败条件)。
 // keep 空集=删全部对象 → 全透明 PNG(合法; 宿主"该层无未偏离对象"语义)。
+// (#2971) engine: Destructive(删对象+GenerateContent 改 doc 页字典, 用后即弃;
+// bytes 池常驻 → 重渲染只付解析 CPU 不付磁盘 IO)。
 bool renderPageStratum(const std::string& pdfPath, int pageIndex,
                        const std::vector<int>& keepObjs, int canvasW, int canvasH,
                        double dpi, PageBg& out) {
+    pdfengine::statAddStratum();
     out = PageBg();
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
+    return pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Destructive,
+        [&](FPDF_DOCUMENT doc) {
     FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
-    if (!page) { FPDF_CloseDocument(doc); return false; }
+    pdfengine::statAddPageLoad();
+    if (!page) return false;
     bool ok = false;
     do {
         const double wPt = FPDF_GetPageWidth(page);
@@ -609,6 +592,7 @@ bool renderPageStratum(const std::string& pdfPath, int pageIndex,
         FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0x00000000);
         // flags=0 不渲染注解(见接口注释)
         FPDF_RenderPageBitmap(bmp, page, 0, 0, cw, ch, 0, 0);
+        pdfengine::statAddPageRender();
         bitmapToRgba(bmp, out.rgba, out.w, out.h);   // BGRA→RGBA 保 alpha 通道
         FPDFBitmap_Destroy(bmp);
         if (out.rgba.empty()) break;
@@ -617,8 +601,8 @@ bool renderPageStratum(const std::string& pdfPath, int pageIndex,
         ok = true;
     } while (false);
     FPDF_ClosePage(page);
-    FPDF_CloseDocument(doc);
     return ok;
+        });   // runWithDoc lambda end
 }
 
 namespace {
@@ -646,6 +630,7 @@ bool extractPageFromDoc(FPDF_DOCUMENT doc, int pageIndex, const ExtractOptions& 
                         bool renderBg, PageExtract& pe) {
     pe = PageExtract();
     FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
+    pdfengine::statAddPageLoad();
     if (!page) return false;
     bool ok = false;
     do {
@@ -728,6 +713,7 @@ bool extractPageFromDoc(FPDF_DOCUMENT doc, int pageIndex, const ExtractOptions& 
             if (bmp) {
                 FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0x00000000);  // 透明底
                 FPDF_RenderPageBitmap(bmp, page, 0, 0, cw, ch, 0, FPDF_ANNOT);
+                pdfengine::statAddPageRender();
                 const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
                 const int stride = FPDFBitmap_GetStride(bmp);
                 pe.bgRgba.resize((size_t)cw * ch * 4);
@@ -985,19 +971,16 @@ std::string buildMetadata(const std::string& pdfPath, int page, double dpi,
 } // namespace
 
 // ------------------------------------------------ 主提取流程(单页)
+// (#2971) engine: Clean 复用常驻 doc(提取不删对象, 免每请求全档解析)
 bool extractPdfPage(const std::string& pdfPath, int pageIndex,
                     pdffcc::FccProject& outProj,
                     const ExtractOptions& opt, ExtractStats* outStats) {
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
     PageExtract pe;
-    // 无层兜底也须有效画布 → extractPageFromDoc 失败即整体失败
-    bool ok = extractPageFromDoc(doc, pageIndex, opt, true, pe);
-    FPDF_CloseDocument(doc);
+    const bool ok = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
+            // 无层兜底也须有效画布 → extractPageFromDoc 失败即整体失败
+            return extractPageFromDoc(doc, pageIndex, opt, true, pe);
+        });
     if (!ok) {
         fprintf(stderr, "[pdf-extract] 页提取失败: %s page=%d\n", pdfPath.c_str(), pageIndex);
         if (outStats) *outStats = pe.stats;
@@ -1034,17 +1017,14 @@ bool extractPdfPage(const std::string& pdfPath, int pageIndex,
 }
 
 // ------------------------------------------------ (#2944) 全页提取 → 单一编辑工程
+// (#2971) engine: Clean 复用常驻 doc(提取不删对象)
 bool extractPdfAllPages(const std::string& pdfPath, int entryPage,
                         pdffcc::FccProject& outProj,
                         const ExtractOptions& opt, ExtractStats* outStats) {
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
+    const bool okAll = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
     int pageCount = FPDF_GetPageCount(doc);
-    if (pageCount <= 0) { FPDF_CloseDocument(doc); return false; }
+    if (pageCount <= 0) return false;
     if (entryPage < 0 || entryPage >= pageCount) entryPage = 0;
 
     outProj = pdffcc::FccProject();
@@ -1107,7 +1087,6 @@ bool extractPdfAllPages(const std::string& pdfPath, int entryPage,
             ",\"cw\":" + std::to_string(pe.cw) +
             ",\"ch\":" + std::to_string(pe.ch) + "}";
     }
-    FPDF_CloseDocument(doc);
     if (!haveGeom) return false;
     if (!haveCanvas) { outProj.canvasW = fbCw; outProj.canvasH = fbCh; }
     // (#2944图像层) 混合尺寸页: 图像摆放(当前+基线)由该页画布 px 换算到工程画布 px
@@ -1154,50 +1133,50 @@ bool extractPdfAllPages(const std::string& pdfPath, int entryPage,
         ",\"pdf_text_sigs\":\"" + textSigs + "\"");
     if (outStats) *outStats = total;
     return true;
+        });   // runWithDoc lambda end
+    if (!okAll) return false;
+    return true;
 }
 
 // ------------------------------------------------ (#2960) 懒加载: 逐页几何摘要
+// (#2971) engine: Clean 复用常驻 doc
 bool pdfPageGeometries(const std::string& pdfPath, double dpi, int maxPixels,
                        std::vector<PageGeom>& out) {
     out.clear();
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
-    collectGeometriesFromDoc(doc, dpi, maxPixels, out);
-    FPDF_CloseDocument(doc);
-    return !out.empty();
+    const bool ok = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
+            collectGeometriesFromDoc(doc, dpi, maxPixels, out);
+            return !out.empty();
+        });
+    return ok;
 }
 
 // ------------------------------------------------ (#2960) 懒加载: 仅入口页提取
+// (#2971) engine: Clean 复用常驻 doc(提取不删对象; 前置失败也给几何)
 bool extractPdfLazy(const std::string& pdfPath, int entryPage,
                     pdffcc::FccProject& outProj,
                     const ExtractOptions& opt, ExtractStats* outStats) {
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
+    PageExtract pe;
+    std::vector<PageGeom> geoms;
+    const bool ok = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
     const int pageCount = FPDF_GetPageCount(doc);
-    if (pageCount <= 0) { FPDF_CloseDocument(doc); return false; }
+    if (pageCount <= 0) return false;
     if (entryPage < 0 || entryPage >= pageCount) entryPage = 0;
 
-    PageExtract pe;
     if (!extractPageFromDoc(doc, entryPage, opt, true, pe)) {
         fprintf(stderr, "[pdf-lazy] 入口页提取失败: %s page=%d\n", pdfPath.c_str(), entryPage);
-        std::vector<PageGeom> geoms;   // 失败也要给调用方 stats
-        collectGeometriesFromDoc(doc, opt.dpi, opt.maxPixels, geoms);
-        FPDF_CloseDocument(doc);
-        if (outStats) *outStats = pe.stats;
+        collectGeometriesFromDoc(doc, opt.dpi, opt.maxPixels, geoms);   // 失败也给几何
         return false;
     }
     // 其余页只取几何(不遍历对象): 总页数/逐页画布供宿主列页行 + 写回定位
-    std::vector<PageGeom> geoms;
     collectGeometriesFromDoc(doc, opt.dpi, opt.maxPixels, geoms);
-    FPDF_CloseDocument(doc);
+    return true;
+        });   // runWithDoc lambda end
+    if (!ok) {
+        if (outStats) *outStats = pe.stats;
+        return false;
+    }
 
     outProj = pdffcc::FccProject();
     outProj.canvasW = pe.cw;
@@ -1223,28 +1202,24 @@ bool extractPdfLazy(const std::string& pdfPath, int entryPage,
 }
 
 // ------------------------------------------------ (#2960) 懒加载: 增量提取单页图层
+// (#2971) engine: Clean 复用常驻 doc(提取不删对象; renderBg=false)
 bool extractPdfPageFragment(const std::string& pdfPath, int page,
                             int canvasW, int canvasH,
                             pdffcc::FccProject& outProj, PageBaselines& outBase,
                             const ExtractOptions& opt, ExtractStats* outStats) {
     outProj = pdffcc::FccProject();
     outBase = PageBaselines();
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
+    PageExtract pe;   // renderBg=false: 背景位图由 #bgN 惰性请求, 片段只含图层对象
+    const bool ok = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
     const int pageCount = FPDF_GetPageCount(doc);
     if (page < 0 || page >= pageCount) {
         fprintf(stderr, "[pdf-page] 页号越界: %s page=%d (共%d页)\n",
                 pdfPath.c_str(), page, pageCount);
-        FPDF_CloseDocument(doc);
         return false;
     }
-    PageExtract pe;   // renderBg=false: 背景位图由 #bgN 惰性请求, 片段只含图层对象
-    bool ok = extractPageFromDoc(doc, page, opt, false, pe);
-    FPDF_CloseDocument(doc);
+    return extractPageFromDoc(doc, page, opt, false, pe);
+        });   // runWithDoc lambda end
     if (!ok) {
         fprintf(stderr, "[pdf-page] 页提取失败: %s page=%d\n", pdfPath.c_str(), page);
         if (outStats) *outStats = pe.stats;
@@ -1263,18 +1238,17 @@ bool extractPdfPageFragment(const std::string& pdfPath, int page,
 }
 
 // ------------------------------------------------ (#2960) 懒加载: 单页缩略图
+// (#2971) engine: Clean 复用常驻 doc
 bool renderPageThumbnail(const std::string& pdfPath, int pageIndex, int maxDim,
                          std::vector<uint8_t>& outRgba, int& outW, int& outH) {
     outRgba.clear();
     outW = outH = 0;
     if (maxDim <= 0) return false;
-    std::vector<uint8_t> pdfBytes;
-    if (!loadPdfBytes(pdfPath, pdfBytes)) return false;
-    std::lock_guard<std::mutex> lk(*s_lock);
-    ensurePdfiumInit();
-    FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-    if (!doc) return false;
+    pdfengine::statAddThumb();
+    const bool ok = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
     FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
+    pdfengine::statAddPageLoad();
     bool ok = false;
     if (page) {
         const double wPt = FPDF_GetPageWidth(page);
@@ -1291,6 +1265,7 @@ bool renderPageThumbnail(const std::string& pdfPath, int pageIndex, int maxDim,
             if (bmp) {
                 FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);
                 FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, FPDF_ANNOT);
+                pdfengine::statAddPageRender();
                 const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
                 const int stride = FPDFBitmap_GetStride(bmp);
                 outRgba.assign((size_t)w * h * 4, 255);
@@ -1311,7 +1286,8 @@ bool renderPageThumbnail(const std::string& pdfPath, int pageIndex, int maxDim,
         }
         FPDF_ClosePage(page);
     }
-    FPDF_CloseDocument(doc);
+    return ok;
+        });   // runWithDoc lambda end
     return ok;
 }
 

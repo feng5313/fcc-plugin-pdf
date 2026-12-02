@@ -3,6 +3,7 @@
 //   之后悬垂(实测随机 AV) — 全部对象侧 API 在 tp 存活期内完成。
 #include "pdf_text_extract.h"
 #include "pdf_vector_extract.h"
+#include "pdf_pdfium_engine.h"
 #include "pdf_paths.h"
 #include "fpdf_text.h"
 #include "fpdf_edit.h"
@@ -149,37 +150,9 @@ static void extractRuns(FPDF_PAGE page, FPDF_TEXTPAGE tp, PageText& out, TextExt
 }
 
 // ---------------------------------------------------------------- 载入与页级提取
-// 文档载入同 #2944 惯例: 全量读文件字节 → FPDF_LoadMemDocument(规避路径编码差异)
-static bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
-    FILE* f = nullptr;
-#ifdef _WIN32
-    std::wstring w = pdfpaths::pdfWideFromUtf8(path);   // UTF-8 → UTF-16
-    f = _wfopen(w.c_str(), L"rb");
-#else
-    f = fopen(path.c_str(), "rb");
-#endif
-    if (!f) return false;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n <= 0) { fclose(f); return false; }
-    out.resize((size_t)n);
-    size_t rd = fread(out.data(), 1, (size_t)n, f);
-    fclose(f);
-    return rd == (size_t)n;
-}
+// (#2971) 文档载入走 pdfengine 常驻 doc(字节池+解析复用, 废旧"全量读+每请求
+// 新建 doc"与全局锁; readFileBytes/OwnedDoc/loadDoc 废除)
 
-// ⚠️ FPDF_LoadMemDocument **不拷贝**缓冲(悬垂=静默崩溃) — 字节须与 doc 同生命周期
-struct OwnedDoc {
-    FPDF_DOCUMENT doc = nullptr;
-    std::vector<uint8_t> bytes;
-};
-
-static bool loadDoc(const std::string& pdfPath, OwnedDoc& od) {
-    pdfvec::ensurePdfiumInit();
-    if (!readFileBytes(pdfPath, od.bytes)) return false;
-    od.doc = FPDF_LoadMemDocument(od.bytes.data(), (int)od.bytes.size(), nullptr);
-    return od.doc != nullptr;
-}
-// 载入→提取→严格逆序释放(tp 先于 page 先于 doc); 全程持 pdfium 锁
 static bool extractOne(FPDF_DOCUMENT doc, int page, PageText& out, TextExtractStats* st) {
     FPDF_PAGE pg = FPDF_LoadPage(doc, page);
     if (!pg) { if (st) st->pagesFailed++; return false; }
@@ -199,15 +172,11 @@ static bool extractOne(FPDF_DOCUMENT doc, int page, PageText& out, TextExtractSt
 }
 
 bool extractPageTexts(const std::string& pdfPath, int page, PageText& out, TextExtractStats* st) {
-    std::lock_guard<std::mutex> lk(*pdfvec::pdfvecLock());
-    OwnedDoc od;
-    if (!loadDoc(pdfPath, od)) return false;
-    bool ok = extractOne(od.doc, page, out, st);
-    FPDF_CloseDocument(od.doc);   // 先关 doc(内部引用字节), 再释放 od.bytes(析构)
-    return ok;
+    return pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) { return extractOne(doc, page, out, st); });
 }
 
-// 已载入页直接提取(写回侧新基线重提; 不加锁 — 调用方(objects 模式)已持锁)
+// 已载入页直接提取(写回侧新基线重提; 调用方已在 worker/doc 上下文)
 bool extractLoadedPageText(FPDF_PAGE page, FPDF_TEXTPAGE tp, PageText& out, TextExtractStats* st) {
     if (!page || !tp) return false;
     out.page = -1;   // 页号由调用方上下文可知
@@ -218,19 +187,18 @@ bool extractLoadedPageText(FPDF_PAGE page, FPDF_TEXTPAGE tp, PageText& out, Text
 }
 
 bool extractAllPagesTexts(const std::string& pdfPath, std::vector<PageText>& out, TextExtractStats* st) {
-    std::lock_guard<std::mutex> lk(*pdfvec::pdfvecLock());
-    OwnedDoc od;
-    if (!loadDoc(pdfPath, od)) return false;
-    int n = FPDF_GetPageCount(od.doc);
+    return pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
+        [&](FPDF_DOCUMENT doc) {
+    int n = FPDF_GetPageCount(doc);
     out.clear();
     int okPages = 0;
     for (int p = 0; p < n; p++) {
         PageText pt;
-        if (extractOne(od.doc, p, pt, st)) { out.push_back(std::move(pt)); okPages++; }
+        if (extractOne(doc, p, pt, st)) { out.push_back(std::move(pt)); okPages++; }
         else { PageText empty; empty.page = p; empty.wPt = 0; empty.hPt = 0; out.push_back(std::move(empty)); }
     }
-    FPDF_CloseDocument(od.doc);
     return okPages > 0;
+        });
 }
 
 // ---------------------------------------------------------------- run → TextBox

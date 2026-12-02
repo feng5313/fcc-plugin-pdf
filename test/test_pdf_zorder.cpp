@@ -106,7 +106,7 @@ int main() {
         std::filesystem::copy_file("test_vector.pdf", pdf, ec);
         if (ec) { printf("[SKIP] test_vector.pdf 缺失\n"); return 2; }
     }
-    std::lock_guard<std::mutex> lk(*pdfvecLock());
+    // (#2971) pdfvecLock 已废(engine 并行引擎); 测试单线程直调 PDFium 无需锁
     ensurePdfiumInit();
 
     auto bytes = readBytes(pdf);

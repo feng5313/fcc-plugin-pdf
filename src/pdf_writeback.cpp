@@ -10,6 +10,7 @@
 #include "pdf_vec_internal.h"
 #include "pdf_text_extract.h"
 #include "pdf_text_writeback.h"
+#include "pdf_pdfium_engine.h"
 #include "pdf_paths.h"
 #include "fpdf_text.h"
 #include <cstdio>
@@ -608,13 +609,11 @@ bool writebackFccToPdf(const std::string& fccPath,
         // (#14960) 「插入的新页」锚点链(宿主随工程 metadata 持久化): id → 锚点页id(-1=末尾)
         std::map<int, int> anchors;
         jsonGetInsertAnchors(proj.metadataJson, anchors);
-        // 4. 读 PDF + 逐页写回(单次 SaveAsCopy)
-        std::vector<uint8_t> pdfBytes;
-        if (!readAllBytes(pdfPath, pdfBytes)) break;
-        std::lock_guard<std::mutex> lk(*pdfvec::pdfvecLock());
-        pdfvec::ensurePdfiumInit();
-        FPDF_DOCUMENT doc = FPDF_LoadMemDocument(pdfBytes.data(), (int)pdfBytes.size(), nullptr);
-        if (!doc) break;
+        // 4. 读 PDF + 逐页写回(单次 SaveAsCopy) — (#2971) engine Destructive:
+        //    删对象/改页/插页/写内容流修改 doc → 用后即弃; 档字节经 engine 池常驻。
+        //    runWithDoc 失败(文件不可读/解析失败)=旧 break 语义
+        const bool docOk = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Destructive,
+            [&](FPDF_DOCUMENT doc) -> bool {
         do {
             int pageCount = FPDF_GetPageCount(doc);
             if (originalCount <= 0 || originalCount > pageCount) originalCount = pageCount;
@@ -1155,7 +1154,9 @@ bool writebackFccToPdf(const std::string& fccPath,
             resultPdf = pdfPath;
             ok = true;
         } while (false);
-        FPDF_CloseDocument(doc);
+        return true;   // doc 已执行(成败由捕获的 ok/resultPdf 表达)
+            });   // runWithDoc lambda end
+        if (!docOk) break;   // 源 PDF 读取/解析失败
     } while (false);
     if (outStats) *outStats = stats;
     if (outPdfPath) *outPdfPath = resultPdf;

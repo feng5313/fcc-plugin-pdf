@@ -127,6 +127,7 @@ add_library(fcc_pdf_plugin SHARED
     src/pdf_vector_extract.cpp
     src/pdf_writeback.cpp
     src/pdf_edit_bridge.cpp
+    src/pdf_pdfium_engine.cpp
     src/pdf_text_format.cpp
     src/pdf_text_extract.cpp
     src/pdf_text_writeback.cpp)
@@ -194,7 +195,7 @@ endif()
 
 # ---- PDF→fcc 矢量转换测试(链 PDFium) ----
 add_executable(fcc_pdf_extract_test test/test_pdf_vector_extract.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_pdfium_engine.cpp
     src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_extract_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_extract_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
@@ -210,7 +211,8 @@ endif()
 
 # ---- fcc→PDF 写回测试(链 PDFium) ----
 add_executable(fcc_pdf_writeback_test test/test_pdf_writeback.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_pdfium_engine.cpp
+    src/pdf_writeback.cpp
     src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_writeback_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_writeback_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
@@ -226,7 +228,8 @@ endif()
 
 # ---- v47 编辑桥集成测试(链 PDFium) ----
 add_executable(fcc_pdf_bridge_test test/test_pdf_edit_bridge.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_pdfium_engine.cpp
+    src/pdf_writeback.cpp
     src/pdf_edit_bridge.cpp
     src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_bridge_test PRIVATE src "${PDFIUM_DIR}/include")
@@ -243,7 +246,8 @@ endif()
 
 # ---- (#2944图像层) 页内图像对象独立像素层测试(链 PDFium) ----
 add_executable(fcc_pdf_image_test test/test_pdf_image_extract.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_writeback.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_pdfium_engine.cpp
+    src/pdf_writeback.cpp
     src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
 target_include_directories(fcc_pdf_image_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_image_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
@@ -259,7 +263,7 @@ endif()
 
 # ---- (#2944) pdfium RemoveObject→reinsert z 序重排能力测试(链 PDFium) ----
 add_executable(fcc_pdf_zorder_test test/test_pdf_zorder.cpp
-    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_pdfium_engine.cpp
     src/pdf_text_format.cpp src/pdf_text_extract.cpp)
 target_include_directories(fcc_pdf_zorder_test PRIVATE src "${PDFIUM_DIR}/include")
 target_link_libraries(fcc_pdf_zorder_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
@@ -271,4 +275,24 @@ if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
     add_custom_command(TARGET fcc_pdf_zorder_test POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PDFIUM_DIR}/bin/pdfium.dll" "$<TARGET_FILE_DIR:fcc_pdf_zorder_test>")
+endif()
+
+# ---- (#2971) PDFium 跨文档并发压力+文档复用+免重复渲染断言+性能数字 ----
+# 覆盖: ①多线程并行渲染 vs 串行结果 hash 逐位一致 ②长跑无崩溃 ③engine
+# doc/bytes 池复用断言(docParses==1) ④磁盘幂等缓存命中零重渲断言
+# ⑤串行 vs 并行 8 层 stratum 总耗时(性能数字)
+add_executable(fcc_pdf_parallel_test test/test_pdf_parallel.cpp
+    src/pdf_fcc_format.cpp src/pdf_vector_extract.cpp src/pdf_pdfium_engine.cpp
+    src/pdf_writeback.cpp src/pdf_edit_bridge.cpp
+    src/pdf_text_format.cpp src/pdf_text_extract.cpp src/pdf_text_writeback.cpp)
+target_include_directories(fcc_pdf_parallel_test PRIVATE src "${PDFIUM_DIR}/include")
+target_link_libraries(fcc_pdf_parallel_test PRIVATE "${PDFIUM_DIR}/lib/pdfium.dll.lib")
+if(MSVC)
+    target_compile_options(fcc_pdf_parallel_test PRIVATE /utf-8 /W1)
+    set_target_properties(fcc_pdf_parallel_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+if(WIN32 AND EXISTS "${PDFIUM_DIR}/bin/pdfium.dll")
+    add_custom_command(TARGET fcc_pdf_parallel_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFIUM_DIR}/bin/pdfium.dll" "$<TARGET_FILE_DIR:fcc_pdf_parallel_test>")
 endif()
