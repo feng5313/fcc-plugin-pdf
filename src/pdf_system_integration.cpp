@@ -47,6 +47,8 @@
 #include <cstdarg>
 #include <string>
 
+#include "pdf_paths.h"   // 须在 windows.h/winreg.h 之后(避免污染 LEAN 语境)
+
 #pragma comment(lib, "advapi32.lib")  // 注册表
 #pragma comment(lib, "shell32.lib")   // SHChangeNotify
 
@@ -78,13 +80,7 @@ static void sysLog(const char* fmt, ...) {
 }
 
 static std::string toUtf8(const std::wstring& ws) {
-    if (ws.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(),
-                                nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string s((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), &s[0], n, nullptr, nullptr);
-    return s;
+    return pdfpaths::pdfUtf8FromWide(ws);   // 统一 UTF-16 → UTF-8(#2970 消重)
 }
 
 // ---------- 路径推导 (全部运行时, 无硬编码) ----------

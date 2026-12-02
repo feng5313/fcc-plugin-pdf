@@ -10,6 +10,7 @@
 #include "pdf_vec_internal.h"
 #include "pdf_text_extract.h"
 #include "pdf_text_writeback.h"
+#include "pdf_paths.h"
 #include "fpdf_text.h"
 #include <cstdio>
 #include <cstring>
@@ -68,10 +69,7 @@ static double jsonGetNumber(const std::string& json, const char* key, double def
 static bool readAllBytes(const std::string& utf8Path, std::vector<uint8_t>& out) {
     out.clear();
 #ifdef _WIN32
-    std::wstring w;
-    w.resize(MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, nullptr, 0) - 1);
-    MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, w.data(), (int)w.size() + 1);
-    FILE* f = _wfopen(w.c_str(), L"rb");
+    FILE* f = _wfopen(pdfpaths::pdfWideFromUtf8(utf8Path).c_str(), L"rb");
 #else
     FILE* f = fopen(utf8Path.c_str(), "rb");
 #endif
@@ -84,14 +82,7 @@ static bool readAllBytes(const std::string& utf8Path, std::vector<uint8_t>& out)
 }
 
 static std::wstring toWide(const std::string& u8) {
-    std::wstring w;
-#ifdef _WIN32
-    w.resize(MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), -1, nullptr, 0) - 1);
-    MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), -1, w.data(), (int)w.size() + 1);
-#else
-    w.assign(u8.begin(), u8.end());
-#endif
-    return w;
+    return pdfpaths::pdfWideFromUtf8(u8);   // 统一 UTF-8→宽(非Win逐字节, 与旧行为一致)
 }
 
 // 原子替换: tmp → dest(存在则覆盖)

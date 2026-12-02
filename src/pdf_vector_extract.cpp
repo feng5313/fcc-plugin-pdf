@@ -4,6 +4,7 @@
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
 #include "pdf_text_extract.h"   // (#2947) 文本层提取
+#include "pdf_paths.h"
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -246,10 +247,7 @@ void buildCurve(const SubPath& sp, pdffcc::FccCurve& c, double wPt, double hPt) 
 static bool loadPdfBytes(const std::string& pdfPath, std::vector<uint8_t>& out) {
     FILE* f = nullptr;
 #ifdef _WIN32
-    std::wstring wpath;
-    wpath.resize((size_t)MultiByteToWideChar(CP_UTF8, 0, pdfPath.c_str(), -1, nullptr, 0) - 1);
-    MultiByteToWideChar(CP_UTF8, 0, pdfPath.c_str(), -1, wpath.data(), (int)wpath.size() + 1);
-    f = _wfopen(wpath.c_str(), L"rb");
+    f = _wfopen(pdfpaths::pdfWideFromUtf8(pdfPath).c_str(), L"rb");
 #else
     f = fopen(pdfPath.c_str(), "rb");
 #endif

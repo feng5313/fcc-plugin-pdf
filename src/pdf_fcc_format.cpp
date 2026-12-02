@@ -5,6 +5,7 @@
 //   · stack.xml(<image w h fcc_version="1"> + <stack> + <layer/>)
 //   · fcc_curves / fcc_vstyle 字符串(%.6f 锚点, S token, | 分曲)
 #include "pdf_fcc_format.h"
+#include "pdf_paths.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -910,10 +911,7 @@ static std::string extractAttrLocal(const std::string& tag, const std::string& n
 static bool readFileBytes(const std::string& path, std::string& out) {
     out.clear();
 #ifdef _WIN32
-    std::wstring wpath;
-    wpath.resize(MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0) - 1);
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), (int)wpath.size() + 1);
-    FILE* f = _wfopen(wpath.c_str(), L"rb");
+    FILE* f = _wfopen(pdfpaths::pdfWideFromUtf8(path).c_str(), L"rb");
 #else
     FILE* f = fopen(path.c_str(), "rb");
 #endif
@@ -927,10 +925,7 @@ static bool readFileBytes(const std::string& path, std::string& out) {
 
 static bool writeFileBytes(const std::string& path, const std::string& data) {
 #ifdef _WIN32
-    std::wstring wpath;
-    wpath.resize(MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0) - 1);
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), (int)wpath.size() + 1);
-    FILE* f = _wfopen(wpath.c_str(), L"wb");
+    FILE* f = _wfopen(pdfpaths::pdfWideFromUtf8(path).c_str(), L"wb");
 #else
     FILE* f = fopen(path.c_str(), "wb");
 #endif
@@ -1081,10 +1076,7 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
         {
             // 目录创建(UTF-8 转宽)
             std::string sidecarDir = sc.substr(0, sc.find_last_of("/\\"));
-            std::wstring ws;
-            ws.resize(MultiByteToWideChar(CP_UTF8, 0, sidecarDir.c_str(), -1, nullptr, 0) - 1);
-            MultiByteToWideChar(CP_UTF8, 0, sidecarDir.c_str(), -1, ws.data(), (int)ws.size() + 1);
-            CreateDirectoryW(ws.c_str(), nullptr);  // 已存在=ERROR_ALREADY_EXISTS, 无害
+            CreateDirectoryW(pdfpaths::pdfWideFromUtf8(sidecarDir).c_str(), nullptr);
         }
 #endif
         writeFileBytes(sc, proj.metadataJson);

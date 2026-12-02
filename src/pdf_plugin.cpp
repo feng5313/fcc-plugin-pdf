@@ -26,6 +26,7 @@
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
 #include "pdf_version.h"
+#include "pdf_paths.h"
 
 // windows.h 瘦身: 不引入 winsock (其 #define s_fccHost 等访问宏会污染标识符)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -97,11 +98,7 @@ PageResult s_pageResult;
 
 std::wstring utf8ToWide(const char* s) {
     if (!s || !*s) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-    if (n <= 1) return {};
-    std::wstring w((size_t)n - 1, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
-    return w;
+    return pdfpaths::pdfWideFromUtf8(std::string(s));
 }
 
 // ---------- 惰性文档加载 (#2965: FPDF_FILEACCESS 分块读, 禁止整档入内存) ----------

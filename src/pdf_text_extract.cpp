@@ -3,6 +3,7 @@
 //   之后悬垂(实测随机 AV) — 全部对象侧 API 在 tp 存活期内完成。
 #include "pdf_text_extract.h"
 #include "pdf_vector_extract.h"
+#include "pdf_paths.h"
 #include "fpdf_text.h"
 #include "fpdf_edit.h"
 #include <cmath>
@@ -152,17 +153,7 @@ static void extractRuns(FPDF_PAGE page, FPDF_TEXTPAGE tp, PageText& out, TextExt
 static bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
     FILE* f = nullptr;
 #ifdef _WIN32
-    std::wstring w;
-    for (size_t i = 0; i < path.size();) {   // UTF-8 → UTF-16
-        unsigned c = (unsigned char)path[i];
-        uint32_t cp = c; size_t adv = 1;
-        if (c >= 0xF0 && i + 3 < path.size()) { cp = ((c & 7) << 18) | ((path[i+1] & 63) << 12) | ((path[i+2] & 63) << 6) | (path[i+3] & 63); adv = 4; }
-        else if (c >= 0xE0 && i + 2 < path.size()) { cp = ((c & 15) << 12) | ((path[i+1] & 63) << 6) | (path[i+2] & 63); adv = 3; }
-        else if (c >= 0xC0 && i + 1 < path.size()) { cp = ((c & 31) << 6) | (path[i+1] & 63); adv = 2; }
-        i += adv;
-        if (cp >= 0x10000) { w += (wchar_t)(0xD800 + ((cp - 0x10000) >> 10)); w += (wchar_t)(0xDC00 + ((cp - 0x10000) & 0x3FF)); }
-        else w += (wchar_t)cp;
-    }
+    std::wstring w = pdfpaths::pdfWideFromUtf8(path);   // UTF-8 → UTF-16
     f = _wfopen(w.c_str(), L"rb");
 #else
     f = fopen(path.c_str(), "rb");

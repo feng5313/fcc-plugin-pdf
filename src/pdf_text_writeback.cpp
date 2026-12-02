@@ -1,6 +1,7 @@
 // pdf_text_writeback.cpp — (#2947) 文本图层写回实现
 #include "pdf_text_writeback.h"
 #include "pdf_text_format.h"
+#include "pdf_paths.h"
 #include "fpdf_text.h"
 #include "fpdf_edit.h"
 #include <cstdio>
@@ -34,7 +35,11 @@ static FPDF_FONT loadFontCached(FPDF_DOCUMENT doc, const std::string& path,
     auto it = cache.find(path);
     if (it != cache.end()) return it->second;
     FPDF_FONT f = nullptr;
-    FILE* fp = fopen(path.c_str(), "rb");   // fontPath 仅 ASCII 安全路径(宿主提供)
+#ifdef _WIN32
+    FILE* fp = _wfopen(pdfpaths::pdfWideFromUtf8(path).c_str(), L"rb");
+#else
+    FILE* fp = fopen(path.c_str(), "rb");
+#endif
     if (fp) {
         fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
         if (n > 0) {
