@@ -42,14 +42,17 @@ static bool hasStrokeColor(const std::vector<FccCurve>& cs, uint8_t r, uint8_t g
     return false;
 }
 
-// (#2967 z序断言) 带对象锚的层必须 fcc_objidx 单值且严格升序(=顶层 objIndex 升序)
+// (#2968 z序断言) 带锚层(分段合并): 组内 objIdx 严格升序, 层间首值严格升序
+// (= 组首 objIndex 升序 = PDF z 序, 严禁跨异类合并穿插)
 static bool stackOrderedByObjIdx(const std::vector<FccLayer>& layers, int page) {
     int prev = -1;
     for (const auto& l : layers) {
         if (page >= 0 && l.page != page) continue;
         if (l.objIdx.empty()) continue;
-        if (l.objIdx.size() != 1 || l.objIdx[0] <= prev) return false;
-        prev = l.objIdx[0];
+        for (size_t i = 1; i < l.objIdx.size(); i++)
+            if (l.objIdx[i] <= l.objIdx[i - 1]) return false;
+        if (l.objIdx[0] <= prev) return false;
+        prev = l.objIdx.back();
     }
     return true;
 }
@@ -72,10 +75,11 @@ int main() {
     FccProject proj;
     ExtractStats st0;
     CHECK(extractPdfPage(pdfPath, 0, proj, opt, &st0), "initial extract");
-    // (#2967 逐对象分层) fixture=[多 PATH/FORM][text 顶层] → 层栈 = [0]"P1 PDF 背景"
-    // (残底,最底) + 每可提取对象一个 curve 层 + 每 TEXT 对象一个 text 层
+    // (#2968 分段合并产层) fixture=[多 PATH/FORM][text 顶层] → 层栈 = [0]"P1 PDF 背景"
+    // (残底,最底) + 连续 CURVE 对象分段 curve 层(文本在内容流末尾不夹中间 → 全部
+    // PATH 对象合并为段) + TEXT 段层
     CHECK(proj.layers[0].type == "normal" && proj.layers[0].name == "P1 PDF 背景",
-          "#2967 残底槽层位于层栈最底");
+          "#2968 残底槽层位于层栈最底");
     size_t curveLayers = 0, textLayers = 0;
     const FccLayer* bgL = nullptr; const FccLayer* txL = nullptr;
     for (const auto& l : proj.layers) {
@@ -83,73 +87,73 @@ int main() {
         else if (l.type == "text") { textLayers++; txL = &l; }
         else if (!l.image) bgL = &l;
     }
-    CHECK(curveLayers >= 2, "#2967 每矢量对象独立 curve 层(聚合单层已废除)");
+    CHECK(curveLayers >= 1, "#2968 curve 段层(连续同类合并)");
     CHECK(bgL && bgL->name == "P1 PDF 背景", "bg layer");
     CHECK(txL && !txL->textboxes.empty(), "text layer (#2947)");
+    CHECK(stackOrderedByObjIdx(proj.layers, 0), "#2968 z序断言: 层栈=组首objIndex升序");
+    // 段层带分段表 fcc_objsegs(段内对象数>1 时非空, 单对象段也写)
+    bool segsOk = true;
+    for (const auto& l : proj.layers)
+        if (l.type == "curve" && l.objSegs.empty()) segsOk = false;
+    CHECK(segsOk, "#2968 curve 段层带 fcc_objsegs 分段表");
     size_t fillCount0 = 0, strokeCount0 = 0, total0 = 0;
     for (const auto& l : proj.layers) {
         if (l.type != "curve") continue;
         for (const auto& c : l.curves) { (c.fill ? fillCount0 : strokeCount0)++; total0++; }
     }
-    printf("  [info] 初始: curve层=%zu text层=%zu fill=%zu stroke=%zu total=%zu\n",
+    printf("  [info] 初始: curve段层=%zu text段层=%zu fill=%zu stroke=%zu total=%zu\n",
            curveLayers, textLayers, fillCount0, strokeCount0, total0);
     CHECK(fillCount0 >= 2 && strokeCount0 >= 2, "fill/stroke curves exist");
 
-    // ---- 模拟编辑(#2967 逐对象) ----
-    // xIdx = 含红色填充曲线的层 → 改青色 + 追加绿色标记; yIdx = 另一含描边的层 →
-    // 删一条描边。这两个对象被删除重建; **其余对象未编辑必须原地保留**(z 完美),
-    // 故 pathsRemoved 恒=2(旧聚合口径整槽压顶, 一次改动牵连全部对象)。
-    // yIdx = 含"非蓝描边"的层(删其一条非蓝描边; 蓝描边对象保持未编辑 → 可校验原地保留)
-    int xIdx = -1, yIdx = -1;
-    size_t yDel = 0;
+    // ---- 模拟编辑(#2968 段配对): 仅改红→青(曲线数不变 → 段结构对齐) ----
+    // 段配对: 其余对象的段 hash 与页侧对象 hash 匹配 → **原地保留**(z 完美);
+    // 被改对象段 hash 不匹配 → 仅该对象删原重建于末尾。pathsRemoved 恒=1
+    // (旧聚合口径一次改动牵连整槽 = z 反转根因; #2968 段粒度根治)。
+    int xIdx = -1;
     for (size_t i = 0; i < proj.layers.size(); i++) {
         if (proj.layers[i].type != "curve") continue;
         for (const auto& c : proj.layers[i].curves)
             if (c.fill == 1 && c.c1[0] == 255 && c.c1[1] == 0 && c.c1[2] == 0) { xIdx = (int)i; break; }
         if (xIdx >= 0) break;
     }
-    CHECK(xIdx >= 0, "red-fill curve layer found");
-    for (size_t i = 0; i < proj.layers.size(); i++) {
-        if (proj.layers[i].type != "curve" || (int)i == xIdx) continue;
-        for (size_t j = 0; j < proj.layers[i].curves.size(); j++) {
-            const auto& c = proj.layers[i].curves[j];
-            if (c.fill == 0 && !(c.line[0] == 0 && c.line[1] == 0 && c.line[2] == 255)) {
-                yIdx = (int)i; yDel = j; break;
+    CHECK(xIdx >= 0, "red-fill curve segment layer found");
+    size_t redSegIdx = 0, redSegCurves = 0;
+    if (xIdx >= 0) {
+        auto& cx = proj.layers[xIdx].curves;
+        bool cyanDone = false;
+        size_t redAt = 0;
+        for (size_t j = 0; j < cx.size(); j++) {
+            if (!cyanDone && cx[j].fill == 1 && cx[j].c1[0] == 255 && cx[j].c1[1] == 0 &&
+                cx[j].c1[2] == 0) {
+                cx[j].c1[0] = 0; cx[j].c1[1] = 255; cx[j].c1[2] = 255;   // 红→青
+                cx[j].c2[0] = 0; cx[j].c2[1] = 255; cx[j].c2[2] = 255;
+                cx[j].line[0] = 0; cx[j].line[1] = 255; cx[j].line[2] = 255;
+                cyanDone = true;
+                redAt = j;
             }
         }
-        if (yIdx >= 0) break;
-    }
-    CHECK(yIdx >= 0, "另一含描边的层存在(逐对象分层)");
-
-    auto& cx = proj.layers[xIdx].curves;
-    bool cyanDone = false;
-    for (auto& c : cx) {
-        if (!cyanDone && c.fill == 1 && c.c1[0] == 255 && c.c1[1] == 0 && c.c1[2] == 0) {
-            c.c1[0] = 0; c.c1[1] = 255; c.c1[2] = 255;   // 红→青
-            c.c2[0] = 0; c.c2[1] = 255; c.c2[2] = 255;
-            c.line[0] = 0; c.line[1] = 255; c.line[2] = 255;
-            cyanDone = true;
+        CHECK(cyanDone, "fill curve recolored");
+        // 该曲线所在段的序号+段曲线数(重建范围断言用; 段表 objIdx:cnt|...)
+        {
+            const std::string& s = proj.layers[xIdx].objSegs;
+            size_t off = 0, si = 0;
+            size_t q = 0;
+            while (q < s.size()) {
+                size_t bar = s.find('|', q);
+                std::string item = s.substr(q, bar == std::string::npos ? std::string::npos : bar - q);
+                size_t colon = item.find(':');
+                size_t cnt = (size_t)atoi(item.c_str() + colon + 1);
+                if (redAt >= off && redAt < off + cnt) { redSegIdx = si; redSegCurves = cnt; break; }
+                off += cnt; si++;
+                if (bar == std::string::npos) break;
+                q = bar + 1;
+            }
         }
     }
-    CHECK(cyanDone, "fill curve recolored");
-    FccCurve mark;   // 新标记矩形(用户在 fcc 画的新框)
-    mark.isRect = true;
-    mark.xs = {0.30f, 0.40f, 0.40f, 0.30f};
-    mark.ys = {0.30f, 0.30f, 0.40f, 0.40f};
-    mark.fill = 1;
-    mark.c1[0] = 0; mark.c1[1] = 255; mark.c1[2] = 0;     // 绿色标记
-    mark.c2[0] = 0; mark.c2[1] = 255; mark.c2[2] = 0;
-    mark.line[0] = 0; mark.line[1] = 255; mark.line[2] = 0;
-    cx.push_back(mark);
-    // yIdx 层删指定那条描边(模拟用户删除)
-    auto& cy = proj.layers[yIdx].curves;
-    CHECK(yDel < cy.size(), "待删描边在位");
-    cy.erase(cy.begin() + yDel);
     size_t total1 = 0;
     for (const auto& l : proj.layers) if (l.type == "curve") total1 += l.curves.size();
-    const size_t rebuiltCurves = cx.size() + cy.size();
-    printf("  [info] 编辑后: total=%zu 重建曲线=%zu (xIdx=%d yIdx=%d)\n",
-           total1, rebuiltCurves, xIdx, yIdx);
+    printf("  [info] 编辑后: total=%zu 被改段#%zu(段曲线数=%zu)\n",
+           total1, redSegIdx, redSegCurves);
 
     auto fccPath = (tmp / "wb_test.fcc").string();
     CHECK(saveFccProject(fccPath, proj), "save edited project");
@@ -160,7 +164,7 @@ int main() {
     CHECK(hasPdfEditSource(fccPath, &src, &pg), "has edit source");
     CHECK(pg == 0, "edit source page");
 
-    // ---- objects 写回(#2967 逐对象): 仅被改对象删除重建, 未编辑对象原地保留 ----
+    // ---- objects 写回(#2968 段配对): 仅被改对象段删除重建, 其余段对象原地保留 ----
     WritebackStats wb;
     std::string outPdf;
     CHECK(writebackFccToPdf(fccPath, "objects", "", &outPdf, &wb), "objects writeback");
@@ -168,12 +172,12 @@ int main() {
            wb.pagesWritten, wb.pathsRemoved, wb.objectsWritten, wb.pagesUnmodified);
     CHECK(wb.pagesWritten == 1, "1 page written");
     CHECK(wb.pagesUnmodified == 0, "0 pages unmodified (first write)");
-    CHECK(wb.pathsRemoved == 2, "#2967 仅两个被改对象被删除(未编辑对象零牵连=z 完美)");
-    CHECK(wb.objectsWritten == (int)rebuiltCurves, "#2967 written = 重建层曲线数(非全部)");
+    CHECK(wb.pathsRemoved == 1, "#2968 仅被改对象删除(段配对, 未编辑对象零牵连=z 完美)");
+    CHECK(wb.objectsWritten == (int)redSegCurves, "#2968 written = 被改段曲线数(段粒度重建)");
     CHECK(std::filesystem::file_size(pdfPath) > 500, "pdf rewritten non-trivial");
     CHECK(!std::filesystem::exists(pdfPath + ".fccwb.tmp"), "tmp cleaned");
 
-    // ---- 闭环: 重新提取验证编辑生效(#2967 逐对象层, objIndex 升序) ----
+    // ---- 闭环: 重新提取验证编辑生效(#2968 分段层, 组首 objIndex 升序) ----
     FccProject proj2;
     ExtractStats st1;
     CHECK(extractPdfPage(pdfPath, 0, proj2, opt, &st1), "re-extract after writeback");
@@ -181,14 +185,12 @@ int main() {
     size_t curveLayers2 = 0;
     for (const auto& l : proj2.layers)
         if (l.type == "curve") { curveLayers2++; c2.insert(c2.end(), l.curves.begin(), l.curves.end()); }
-    printf("  [info] 重提取: curve层=%zu total=%zu layers=%zu\n",
+    printf("  [info] 重提取: curve段层=%zu total=%zu layers=%zu\n",
            curveLayers2, c2.size(), proj2.layers.size());
-    CHECK(curveLayers2 >= 2, "#2967 重提取仍逐对象分层(未被写回退化为聚合)");
-    CHECK(stackOrderedByObjIdx(proj2.layers, 0), "#2967 z序断言: 重提取层栈=objIndex升序");
+    CHECK(curveLayers2 >= 1, "#2968 重提取仍分段合并(未退化为聚合)");
+    CHECK(stackOrderedByObjIdx(proj2.layers, 0), "#2968 z序断言: 重提取层栈=组首objIndex升序");
     CHECK(c2.size() == total1, "curve count preserved");
     CHECK(hasFillColor(c2, 0, 255, 255), "edited cyan fill roundtrip");
-    CHECK(hasFillColor(c2, 0, 255, 0), "new green mark roundtrip");
-    CHECK(hasAnchor(c2, 0.30, 0.30, 6e-3), "new mark anchor");
     CHECK(!hasFillColor(c2, 255, 0, 0), "original red replaced (重建语义)");
     CHECK(hasStrokeColor(c2, 0, 0, 255), "blue stroke preserved");
     // (#2947) 文本独立成层, 不再计 ignored; 直接校验原文本对象仍在页内(未捕获保留)
@@ -223,6 +225,65 @@ int main() {
         CHECK(!std::filesystem::exists(pdfPath + ".fccwb.tmp"), "idempotent: no tmp file");
     }
 
+    // ---- (#2968) 增删曲线 → 段结构失效 → 整层降级重建(内容零丢失) ----
+    // 用户在宿主增/删层内曲线 → fcc_objsegs 总曲线数 != 层 curves.size() → 逐段配对
+    // 失效 → 层覆盖对象全删 + 整层曲线按层序重建(保守降级: 无从定位被改对象段,
+    // 但重建内容=层当前曲线 → 内容零丢失; z 序部分损失可接受, 幂等仍成立)。
+    {
+        auto pdfS = (tmp / "wb_segsize.pdf").string();
+        std::error_code ecs;
+        std::filesystem::copy_file("test_vector.pdf", pdfS, ecs);
+        if (ecs) printf("[SKIP] test_vector.pdf 缺失\n");
+        else {
+            FccProject ps; ExtractStats sts;
+            CHECK(extractPdfPage(pdfS, 0, ps, opt, &sts), "segsize extract");
+            int segLayer = -1;
+            size_t beforeCurves = 0, coveredObjs = 0;
+            for (size_t i = 0; i < ps.layers.size(); i++) {
+                if (ps.layers[i].type != "curve") continue;
+                beforeCurves += ps.layers[i].curves.size();
+                coveredObjs += ps.layers[i].objIdx.size();
+                if (segLayer < 0) segLayer = (int)i;
+            }
+            CHECK(segLayer >= 0, "segsize: curve 段层 found");
+            FccCurve mark;   // 新标记矩形(用户在 fcc 画的新框 = 增曲线)
+            mark.isRect = true;
+            mark.xs = {0.30f, 0.40f, 0.40f, 0.30f};
+            mark.ys = {0.30f, 0.30f, 0.40f, 0.40f};
+            mark.fill = 1;
+            mark.c1[0] = 0; mark.c1[1] = 255; mark.c1[2] = 0;     // 绿色标记
+            mark.c2[0] = 0; mark.c2[1] = 255; mark.c2[2] = 0;
+            mark.line[0] = 0; mark.line[1] = 255; mark.line[2] = 0;
+            ps.layers[segLayer].curves.push_back(mark);   // 曲线数+1 → 段对齐破坏
+            auto fccS = (tmp / "wb_segsize.fcc").string();
+            CHECK(saveFccProject(fccS, ps), "segsize save project");
+            WritebackStats wbs;
+            std::string outS;
+            CHECK(writebackFccToPdf(fccS, "objects", "", &outS, &wbs), "segsize writeback");
+            printf("  [info] 段失效写回: removed=%d written=%d (层对象=%zu 层曲线=%zu)\n",
+                   wbs.pathsRemoved, wbs.objectsWritten, coveredObjs, beforeCurves + 1);
+            CHECK(wbs.pathsRemoved == (int)coveredObjs,
+                  "#2968 增曲线→段对齐破坏→整层对象删(降级重建)");
+            CHECK(wbs.objectsWritten == (int)(beforeCurves + 1),
+                  "#2968 written = 整层当前曲线数(内容零丢失)");
+            // 闭环: 重提取曲线总数 = 原+1(新增 mark), 标记 roundtrip, z 序合法
+            FccProject rs; ExtractStats str;
+            CHECK(extractPdfPage(pdfS, 0, rs, opt, &str), "segsize re-extract");
+            std::vector<FccCurve> c3;
+            for (const auto& l : rs.layers)
+                if (l.type == "curve") c3.insert(c3.end(), l.curves.begin(), l.curves.end());
+            CHECK(c3.size() == beforeCurves + 1, "#2968 段失效重建后曲线数=原+新增");
+            CHECK(hasFillColor(c3, 0, 255, 0), "segsize: new green mark roundtrip");
+            CHECK(hasAnchor(c3, 0.30, 0.30, 6e-3), "segsize: new mark anchor");
+            CHECK(stackOrderedByObjIdx(rs.layers, 0), "segsize: z序断言(重提取分段层)");
+            // 幂等: 降级重建后未再编辑 → 0 页重写
+            WritebackStats wbs2;
+            std::string outS2;
+            CHECK(writebackFccToPdf(fccS, "objects", "", &outS2, &wbs2), "segsize idempotent");
+            CHECK(wbs2.pagesWritten == 0, "segsize idempotent: 0 pages rewritten");
+        }
+    }
+
     // ---- (#2944) 多页未改页整页跳过: 改 1 页 → 其余 4 页 0 重写且内容不变 ----
     {
         auto mp = (tmp / "wb_multi.pdf").string();
@@ -245,7 +306,13 @@ int main() {
                 ep.layers[editLayer].curves[0].line[0] = 255;
                 ep.layers[editLayer].curves[0].line[1] = 0;
                 ep.layers[editLayer].curves[0].line[2] = 0;
-                editCurves = ep.layers[editLayer].curves.size();
+                // (#2968) 被改曲线所在**段**的曲线数(段表 "objIdx:cnt|..." 首段起算;
+                // curves[0] 恒属首段 — 拼接序=objIndex 升序)
+                const std::string& s = ep.layers[editLayer].objSegs;
+                size_t colon = s.find(':');
+                size_t bar = s.find('|');
+                editCurves = (size_t)atoi(s.c_str() + colon + 1);
+                (void)bar;
             }
             auto fccM = (tmp / "wb_multi.fcc").string();
             CHECK(saveFccProject(fccM, ep), "multi save project");
@@ -256,9 +323,9 @@ int main() {
                    wbm.pagesWritten, wbm.pagesUnmodified, wbm.pathsRemoved, wbm.objectsWritten);
             CHECK(wbm.pagesWritten == 1, "multi: only modified page rewritten");
             CHECK(wbm.pagesUnmodified == 4, "multi: 4 unmodified pages skipped");
-            CHECK(wbm.pathsRemoved == 1, "#2967 multi: 仅被改对象删除(同页其余对象零牵连)");
-            CHECK(wbm.objectsWritten == (int)editCurves, "#2967 multi: written = 被改层曲线数");
-            // 闭环: 未改页内容不变(page0 曲线数一致) + 各页层栈 objIndex 升序
+            CHECK(wbm.pathsRemoved == 1, "#2968 multi: 仅被改对象删除(段配对, 同页其余对象零牵连)");
+            CHECK(wbm.objectsWritten == (int)editCurves, "#2968 multi: written = 被改段曲线数");
+            // 闭环: 未改页内容不变(page0 曲线数一致) + 各页层栈组首 objIndex 升序
             FccProject rp; ExtractStats rst;
             CHECK(extractPdfAllPages(mp, 0, rp, opt, &rst), "multi re-extract");
             size_t p0a = 0, p0b = 0;
@@ -267,7 +334,7 @@ int main() {
             CHECK(p0a == p0b && p0a > 0, "multi: untouched page content preserved");
             bool zOk = true;
             for (int p = 0; p < 5; p++) if (!stackOrderedByObjIdx(rp.layers, p)) zOk = false;
-            CHECK(zOk, "#2967 z序断言: 多页重提取各页层栈=objIndex升序");
+            CHECK(zOk, "#2968 z序断言: 多页重提取各页层栈=组首objIndex升序");
         }
     }
 

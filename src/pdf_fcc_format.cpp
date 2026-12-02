@@ -1043,6 +1043,9 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
             }
             stackXml += " fcc_objidx=\"" + csv + "\"";
         }
+        // (#2968) curve 合并层分段(写回逐对象配对依据; 串仅数字/:/| 无 XML 转义)
+        if (!l.objSegs.empty())
+            stackXml += " fcc_objsegs=\"" + l.objSegs + "\"";
         stackXml += "/>\n";
     }
     stackXml += "  </stack>\n</image>\n";
@@ -1246,18 +1249,20 @@ bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
         }
         // (#2947文本层) 文本框集合(宿主保存/写回读取共用; 原样读, 与 fcc_curves 一致)
         li.textboxes = extractAttrLocal(rl.tag, "fcc_textboxes");
-        // (#2952 D3/R4) 对象层锚点 fcc_objidx="csv"(顶层对象序; 空缺=旧档/非对象层)
-        {
-            std::string csv = extractAttrLocal(rl.tag, "fcc_objidx");
-            size_t q = 0;
-            while (q < csv.size()) {
-                size_t comma = csv.find(',', q);
-                li.objIdx.push_back(atoi(csv.c_str() + q));
-                if (comma == std::string::npos) break;
-                q = comma + 1;
-            }
-        }
-        layers.push_back(std::move(li));
+         // (#2952 D3/R4) 对象层锚点 fcc_objidx="csv"(顶层对象序; 空缺=旧档/非对象层)
+         {
+             std::string csv = extractAttrLocal(rl.tag, "fcc_objidx");
+             size_t q = 0;
+             while (q < csv.size()) {
+                 size_t comma = csv.find(',', q);
+                 li.objIdx.push_back(atoi(csv.c_str() + q));
+                 if (comma == std::string::npos) break;
+                 q = comma + 1;
+             }
+         }
+         // (#2968) curve 合并层分段 fcc_objsegs="objIdx:cnt|..."(原样读, 串无转义)
+         li.objSegs = extractAttrLocal(rl.tag, "fcc_objsegs");
+         layers.push_back(std::move(li));
     }
     // (#2944图像层) .fcc(fcp 容器, stack.xml 恒含 fcc_version)图层序规范为 bottom-up,
     // 不做 Krita top-down 反转(图像层原生尺寸会使 hasCropped 误判); 仅无该标记

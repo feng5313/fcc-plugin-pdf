@@ -753,14 +753,23 @@ bool extractPageFromDoc(FPDF_DOCUMENT doc, int pageIndex, const ExtractOptions& 
     return ok;
 }
 
-// 页产物 → 工程图层。(#2967 逐对象分层) 残底槽层先产(=页组最底, 宿主 #15112 归位同
-// 语义), 其余按顶层 objIndex 升序**逐对象**产层: 矢量对象 → curve 层("P{n} 矢量<i>"),
-// IMAGE 对象 → normal 像素层("P{n} 图像<i>"); i=objIndex+1(名字即 z 序)。文本对象由
-// insertTextLayers 按同序插入。层名含页 id 前缀, page=0-based 归宿属性(写回分发依据);
-// fcc_objidx=单对象锚(宿主 stratum #bs 逐对象取像素 / 写回配对)。
+// 页产物 → 工程图层。(#2968 同类连续分段合并, 根治 #15115 页内图层过多) 残底槽层
+// 先产(=页组最底, 宿主 #15112 归位同语义), 其余把该页**可成层**顶层对象(vecObjs/
+// images/textRuns, 各自 objIndex 升序)归并为一条 z 序列, 按 z 序连续同类型分段产层:
+//   IMAGE          → 逐对象一层(像素层不合并: 宿主逐图像一张原生位图纹理);
+//   连续 CURVE 段  → 一个 curve 层: curves=各对象曲线按 objIndex 序拼接,
+//                    fcc_objidx=组内全部对象序 csv, fcc_objsegs="objIdx:曲线数|..."
+//                    (写回按段切出各对象曲线子集配 hash, 未改对象原地保留);
+//   连续 TEXT 段   → 一个 text 层: textboxes=各对象 run 汇总(run 溯源 srcRuns.
+//                    objIndex 逐 run 保留), fcc_objidx=组内全部对象序 csv;
+//   被 IMAGE/异类打断另起一组 → 层栈顺序=组首 objIdx 升序=PDF z 序(严禁跨异类
+//   合并穿插), 组内对象相对 z 由 PDFium stratum(#bs keep=组全部对象)与曲线拼接
+//   序保序; 中间夹的不可成层对象不产层(留残底, 与逐对象版 #2967 同口径)。
+// 名 "P{n} 矢量|文本|图像<i>"(i=objIndex+1; 段多对象带范围 "<first+1>-<last+1>")。
 // (#2944图像层) 图像层 = 原生位图(w/h) + 该页画布 px 摆放(offX/offY/scale)+
 // 自有标记(基线 hash/bbox/原矩阵); 混合尺寸页的摆放由调用方换算到工程画布基准。
-void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx) {
+void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx,
+                      const ExtractOptions& opt) {
     std::string pfx = "P" + std::to_string(pageIdx + 1) + " ";
     if (!pe.bgRgba.empty()) {
         pdffcc::FccLayer bg;
@@ -793,57 +802,76 @@ void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx) {
         l.objIdx.push_back(im.objIdx);   // (#2952 D3/R4) 图像层单对象锚
         return l;
     };
-    // vecObjs/images 各自已按 objIndex 升序 → 归并产层(严格 z 序)
-    size_t vi = 0, ii = 0;
-    while (vi < pe.vecObjs.size() || ii < pe.images.size()) {
-        if (ii >= pe.images.size() ||
-            (vi < pe.vecObjs.size() && pe.vecObjs[vi].objIdx < pe.images[ii].objIdx)) {
-            PageExtract::VecObj& v = pe.vecObjs[vi++];
+    // (#2968) 可成层对象序列(kind: 0=CURVE 1=IMAGE 2=TEXT; src=源数组下标),
+    // 三源各自 objIndex 升序(对象类型互斥 → 序号不撞) → 归并保持全局 objIndex 升序
+    struct SeqItem { int kind; int objIdx; int src; };
+    std::vector<SeqItem> seq;
+    {
+        size_t vi = 0, ii = 0, ti = 0;
+        while (vi < pe.vecObjs.size() || ii < pe.images.size() || ti < pe.textRuns.size()) {
+            const int vo = vi < pe.vecObjs.size() ? pe.vecObjs[vi].objIdx : INT_MAX;
+            const int im = ii < pe.images.size() ? pe.images[ii].objIdx : INT_MAX;
+            const int tx = ti < pe.textRuns.size() ? pe.textRuns[ti].objIndex : INT_MAX;
+            if (vo < im && vo < tx) { seq.push_back({0, vo, (int)vi}); vi++; }
+            else if (im < tx)       { seq.push_back({1, im, (int)ii}); ii++; }
+            else {   // TEXT: 同对象多 run 归一项(src=首 run 下标, 消费时按 objIndex 推进)
+                seq.push_back({2, tx, (int)ti});
+                while (ti < pe.textRuns.size() && pe.textRuns[ti].objIndex == tx) ti++;
+            }
+        }
+    }
+    // 段名序号: 单对象 "<objIdx+1>"; 段多对象 "<first+1>-<last+1>"(范围含不可成层对象)
+    auto rangeNo = [](int first, int last) -> std::string {
+        return first == last ? std::to_string(first + 1)
+                             : std::to_string(first + 1) + "-" + std::to_string(last + 1);
+    };
+    size_t ri = 0;   // textRuns 消费游标(段序=TEXT 项序=objIndex 升序)
+    size_t i = 0;
+    while (i < seq.size()) {
+        const int kind = seq[i].kind;
+        if (kind == 1) {   // IMAGE: 逐对象一层(#2944 像素层, 不参与合并)
+            proj.layers.push_back(makeImageLayer(pe.images[seq[i].src]));
+            i++;
+            continue;
+        }
+        size_t j = i;   // 连续同 kind 段 [i, j)
+        while (j < seq.size() && seq[j].kind == kind) j++;
+        if (kind == 0) {   // CURVE 段 → 一个合并 curve 层
             pdffcc::FccLayer l;
-            l.name = pfx + "矢量" + std::to_string(v.objIdx + 1);
+            l.name = pfx + "矢量" + rangeNo(seq[i].objIdx, seq[j - 1].objIdx);
             l.type = "curve";
             l.page = pageIdx;
             l.vectorMode = true;
-            l.curves = std::move(v.curves);
-            l.objIdx.push_back(v.objIdx);   // (#2967) 矢量层单对象锚
+            std::string segs;
+            for (size_t k = i; k < j; k++) {
+                const PageExtract::VecObj& v = pe.vecObjs[seq[k].src];
+                l.curves.insert(l.curves.end(), v.curves.begin(), v.curves.end());
+                l.objIdx.push_back(v.objIdx);
+                if (!segs.empty()) segs += "|";
+                segs += std::to_string(v.objIdx) + ":" + std::to_string(v.curves.size());
+            }
+            l.objSegs = std::move(segs);   // (#2968) 写回逐对象分段配对依据
             proj.layers.push_back(std::move(l));
-        } else {
-            proj.layers.push_back(makeImageLayer(pe.images[ii++]));
+        } else {           // TEXT 段 → 一个合并文本层(各对象 run 汇总)
+            std::vector<pdftxt::TextBox> tbs;
+            pdffcc::FccLayer tl;
+            tl.name = pfx + "文本" + rangeNo(seq[i].objIdx, seq[j - 1].objIdx);
+            tl.type = "text";
+            tl.page = pageIdx;
+            tl.w = pe.cw;
+            tl.h = pe.ch;
+            for (size_t k = i; k < j; k++) {
+                const int objIdx = seq[k].objIdx;
+                while (ri < pe.textRuns.size() && pe.textRuns[ri].objIndex == objIdx)
+                    tbs.push_back(pdftxt::runToTextBox(pe.textRuns[ri++], pe.wPt, pe.hPt, opt.dpi));
+                tl.objIdx.push_back(objIdx);
+            }
+            if (!tbs.empty()) {   // 空段(无 run)不产层(防御, 理论不发生)
+                tl.textboxes = pdftxt::encodeTextBoxesAttr(tbs);
+                proj.layers.push_back(std::move(tl));
+            }
         }
-    }
-}
-
-// (#2947文本层/#2967 逐对象) 每个顶层 TEXT 对象一个文本层(含其全部 run → textbox;
-// 提取侧一对象=一 run, 同对象多 run 归一层)。插入位置 = 首个 objIdx > 该对象序的层
-// 之前 → 页内层栈恒为 objIndex 升序(z 严格同源, 无聚合穿插)。
-// 名 "P{n} 文本<i>"(i=objIndex+1); fcc_objidx=单对象锚(与 textbox srcRuns.objIndex
-// 同源, 宿主残底删除集/写回配对依据)。
-void insertTextLayers(pdffcc::FccProject& pageProj, const PageExtract& pe,
-                      int pageIdx, const ExtractOptions& opt) {
-    if (pe.textRuns.empty()) return;
-    const std::string pfx = "P" + std::to_string(pageIdx + 1) + " ";
-    size_t ri = 0;
-    while (ri < pe.textRuns.size()) {
-        const int objIdx = pe.textRuns[ri].objIndex;   // pe.textRuns 已按 objIndex 升序
-        std::vector<pdftxt::TextBox> tbs;
-        while (ri < pe.textRuns.size() && pe.textRuns[ri].objIndex == objIdx)
-            tbs.push_back(pdftxt::runToTextBox(pe.textRuns[ri++], pe.wPt, pe.hPt, opt.dpi));
-        if (tbs.empty()) continue;
-        pdffcc::FccLayer tl;
-        tl.name = pfx + "文本" + std::to_string(objIdx + 1);
-        tl.type = "text";
-        tl.page = pageIdx;
-        tl.w = pe.cw;
-        tl.h = pe.ch;
-        tl.textboxes = pdftxt::encodeTextBoxesAttr(tbs);
-        tl.objIdx.push_back(objIdx);   // (#2967) 文本层单对象锚
-        size_t pos = pageProj.layers.size();
-        for (size_t li = 0; li < pageProj.layers.size(); li++) {
-            const pdffcc::FccLayer& fl = pageProj.layers[li];
-            if (fl.page != pageIdx || fl.objIdx.empty()) continue;   // 残底/无锚层不参与
-            if (fl.objIdx[0] > objIdx) { pos = li; break; }
-        }
-        pageProj.layers.insert(pageProj.layers.begin() + pos, std::move(tl));
+        i = j;
     }
 }
 
@@ -981,8 +1009,7 @@ bool extractPdfPage(const std::string& pdfPath, int pageIndex,
     outProj.canvasW = pe.cw;
     outProj.canvasH = pe.ch;
     pdffcc::FccProject pageProj;
-    appendPageLayers(pageProj, pe, pageIndex);
-    insertTextLayers(pageProj, pe, pageIndex, opt);   // (#2947) 单页路径同样成文本层
+    appendPageLayers(pageProj, pe, pageIndex, opt);   // (#2968) 分段产层(含文本层)
     outProj.layers = std::move(pageProj.layers);
     // 无层兜底: 空背景层(合法工程)
     if (outProj.layers.empty()) {
@@ -1058,9 +1085,7 @@ bool extractPdfAllPages(const std::string& pdfPath, int entryPage,
             entryWPt = pe.wPt; entryHPt = pe.hPt;
         }
         pdffcc::FccProject pageProj;
-        appendPageLayers(pageProj, pe, p);
-        // ---- (#2947文本层) 顶层 TEXT run → 独立文本层(共用 insertTextLayers) ----
-        insertTextLayers(pageProj, pe, p, opt);
+        appendPageLayers(pageProj, pe, p, opt);   // (#2968) 分段产层(含文本层)
         std::string tlist;
         for (const auto& r : pe.textRuns)
             tlist += (tlist.empty() ? "" : ";") + pdffcc::sigToHex(r.hash);
@@ -1180,8 +1205,7 @@ bool extractPdfLazy(const std::string& pdfPath, int entryPage,
     outProj.canvasW = pe.cw;
     outProj.canvasH = pe.ch;
     pdffcc::FccProject pageProj;
-    appendPageLayers(pageProj, pe, entryPage);
-    insertTextLayers(pageProj, pe, entryPage, opt);   // (#2947) 文本层
+    appendPageLayers(pageProj, pe, entryPage, opt);   // (#2968) 分段产层(含文本层)
     if (pageProj.layers.empty()) appendBlankBgLayer(pageProj, entryPage);
     outProj.layers = std::move(pageProj.layers);
 
@@ -1231,8 +1255,7 @@ bool extractPdfPageFragment(const std::string& pdfPath, int page,
     outProj.canvasW = (canvasW > 0) ? canvasW : pe.cw;
     outProj.canvasH = (canvasH > 0) ? canvasH : pe.ch;
     pdffcc::FccProject pageProj;
-    appendPageLayers(pageProj, pe, page);
-    insertTextLayers(pageProj, pe, page, opt);
+    appendPageLayers(pageProj, pe, page, opt);   // (#2968) 分段产层(含文本层)
     scaleImagePlacementToCanvas(pageProj, outProj.canvasW, outProj.canvasH);
     // 片段不含背景层(宿主 #bgN 管线建层); 该页无对象 → 零图层(合法空片段)
     outProj.layers = std::move(pageProj.layers);

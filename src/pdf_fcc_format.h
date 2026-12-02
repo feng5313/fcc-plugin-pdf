@@ -87,6 +87,12 @@ struct FccLayer {
     // 底层矢量/矢量层=组内全部对象序, 图像层=单对象序)。宿主据此把"对象层
     // 可见性/删除/编辑"翻译为背景删除集(真图层语义), 未编辑时跳过渲染。
     std::vector<int> objIdx;
+    // (#2968) curve 合并层分段: fcc_objsegs="objIdx:曲线数|objIdx:曲线数|..."
+    // (段序=objIndex 升序; 段曲线数=提取时该对象曲线条数, 与 curves 拼接序一一
+    // 对应)。写回按段切出各对象曲线子集配 hash → 未改对象原地保留(z 完美);
+    // 宿主编辑增删曲线使总曲线数 != segs 总和 → 写回降级整层重建(内容零丢失)。
+    // 单对象层可缺省(写回隐式一段=整层); 串仅数字/:/|, 无 XML 转义。
+    std::string objSegs;
 };
 
 struct FccProject {
@@ -114,6 +120,7 @@ struct FccLayerIn {
     std::string src;         // 像素条目名(data/layerN.{png|webp|avif}), 空=无像素
     std::string textboxes;   // (#2947) fcc_textboxes 文本层内容串
     std::vector<int> objIdx; // (#2952 D3/R4) fcc_objidx 对象层锚点(csv)
+    std::string objSegs;     // (#2968) fcc_objsegs curve 合并层分段("objIdx:cnt|...")
 };
 
 

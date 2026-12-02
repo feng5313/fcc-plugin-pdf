@@ -18,7 +18,7 @@ bool objIsImage(FPDF_PAGEOBJECT obj);
 
 // (#2944图像层) 页内图像对象提取产物: native 位图 RGBA + 页面摆放几何
 // (bbox 画布像素, y↓; 原矩阵 pt 空间备无损重嵌) + 基线 hash(像素⊕矩阵量化)。
-// (#2967) z 序由 objIdx 决定(逐对象一层); under 仅剩诊断位(首个非矢量对象之前)。
+// (#2968) IMAGE 逐对象一层(不参与连续同类合并); under 仅剩诊断位(不参与层序)。
 struct PageImage {
     std::vector<uint8_t> rgba;             // native bitmap RGBA
     int w = 0, h = 0;                      // native 像素尺寸
@@ -69,9 +69,10 @@ bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
                                const std::vector<int>* rmObjs = nullptr);
 
 // (#2966 分层stratum渲染): 私有 doc 载入(不触碰磁盘)。keepObjs=保留的顶层对象
-// 序集合(与提取侧 objIndex/#bgrm rmObjs 同源, 同一私有 doc 载入次序); 删除其余
-// **全部**顶层对象(任意类型) → FPDFPage_GenerateContent → 透明底 BGRA 渲染
-// (未覆盖像素 alpha=0; 宿主把逐对象 stratum 叠加 = 与看图一致的分层像素)。
+// 序集合(与提取侧 objIndex/#bgrm rmObjs 同源, 同一私有 doc 载入次序; #2968 合并层
+// 传组内全部对象序 csv = 一次渲染一张纹理); 删除其余**全部**顶层对象(任意类型) →
+// FPDFPage_GenerateContent → 透明底 BGRA 渲染(未覆盖像素 alpha=0; 宿主把各层
+// stratum 按层序叠加 = 与看图一致的分层像素)。
 // 画布: canvasW/H>0 → 指定画布(RenderPageBitmap 拉伸铺满, 与曲线归一化坐标/
 // scaleImagePlacementToCanvas 摆放换算同口径); <=0 → 该页自身画布(kEditDpi)。
 // keepObjs 任一序号越界[0, 对象数) / 删除或内容重建失败 → false(不产半成品层);

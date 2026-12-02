@@ -219,6 +219,8 @@ static void testProjectRoundtrip() {
     curves2.type = "curve";
     curves2.vectorMode = true;
     curves2.opacity = 0.75f;
+    curves2.objIdx = {1, 2};              // (#2968) 分段对象锚 csv
+    curves2.objSegs = "1:1|2:1";          // (#2968) 分段表(逐对象曲线数)
     FccCurve c2;
     c2.open = true;
     c2.xs = {0.2f, 0.5f, 0.8f};
@@ -270,6 +272,8 @@ static void testProjectRoundtrip() {
     CHECK(stackXml.find("O:0.2") != std::string::npos, "open curve encoded");
     CHECK(stackXml.find("data/blank.png") != std::string::npos, "shared blank src");
     CHECK(stackXml.find("opacity=\"0.750000\"") != std::string::npos, "opacity attr");
+    CHECK(stackXml.find("fcc_objidx=\"1,2\"") != std::string::npos, "(#2968) fcc_objidx segment csv");
+    CHECK(stackXml.find("fcc_objsegs=\"1:1|2:1\"") != std::string::npos, "(#2968) fcc_objsegs segment table");
     CHECK(bytes.find("image/x-fcp") != std::string::npos, "mimetype first");
 
     // 曲线重读
@@ -284,6 +288,8 @@ static void testProjectRoundtrip() {
         CHECK(in.layers[1].curves.size() == 1 && in.layers[1].curves[0].isRect, "in rect curve");
         CHECK(in.layers[1].curves[0].fill == 1 && in.layers[1].curves[0].c1[0] == 255, "in rect style");
         CHECK(in.layers[2].curves.size() == 1 && in.layers[2].curves[0].open, "in open curve");
+        CHECK((in.layers[2].objIdx == std::vector<int>{1, 2}), "(#2968) in objIdx roundtrip");
+        CHECK(in.layers[2].objSegs == "1:1|2:1", "(#2968) in objSegs roundtrip");
         CHECK(feq(in.layers[2].curves[0].size, 3.f, 1e-3f), "in open style size");
         CHECK(in.layers[2].curves[0].line[2] == 255, "in open style color");
         CHECK(feq(in.layers[2].opacity, 0.75f), "in layer opacity");

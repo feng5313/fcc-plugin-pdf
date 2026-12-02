@@ -1,8 +1,9 @@
 // pdf_writeback.cpp — fcc→PDF 写回实现
-// objects 模式(#2967 逐对象分层): 页签名跳过未编辑页 + curve 层↔页侧对象 1:1 hash
-//   配对(未编辑原地保留 z 完美 / 已改·新建按层序追加重建) + 图像对象逐层配对重建 +
-//   文本对象按框判定 → GenerateContent → SaveAsCopy 临时文件 → 原子替换
-//   → 基线更新(.fcc metadata + sidecar) → 幂等
+// objects 模式(#2968 分段配对): 页签名跳过未编辑页 + curve 层按 fcc_objsegs 段切子集
+//   hash 与页侧对象 hash 配对(未编辑段原地保留 z 完美 / 被改段·隐藏层·增删曲线层
+//   的对象删原重建于末尾) + 图像对象逐层配对重建 + 文本对象按框判定 →
+//   GenerateContent → SaveAsCopy 临时文件 → 原子替换 → 基线更新(.fcc metadata +
+//   sidecar) → 幂等
 // annot 模式: 内容不动 → R:→SQUARE/其余→INK 批注叠加
 #include "pdf_writeback.h"
 #include "pdf_vector_extract.h"
@@ -433,8 +434,9 @@ static std::string setMetaStrKey(const std::string& json, const std::string& key
     return prefix + "\"" + key + "\":\"" + value + "\"}";
 }
 
-// (#2967) 逐对象层配对依据: 层曲线量化 hash 与页侧对象 hash 同函数同基准 → 相等即
-// "该对象未编辑"(原对象原地保留, z 完美)。聚合 under/over 槽与"底层矢量"层名已废除。
+// (#2968 分段配对依据) 层段曲线量化 hash 与页侧对象 hash 同函数同基准 → 相等即
+// "该对象未编辑"(原对象原地保留, z 完美)。单对象层缺省 segs=隐式一段(兼容 #2967
+// 逐对象工程, 行为逐位一致); 多对象层段不对齐 → 整层重建(等价旧聚合兜底)。
 
 // ------------------------------------------------ (#2944图像层) 层像素解码
 // 优先宿主统一解码器(hostDecoder: avif/webp/png — 宿主重存工程后层条目为
@@ -797,21 +799,68 @@ bool writebackFccToPdf(const std::string& fccPath,
                             FPDFText_ClosePage(tp);
                         }
                     }
-                    // ---- (#2967 逐对象分层) curve 层 ↔ 页侧对象 1:1 配对(多重集语义:
-                    // 同 hash 多对象按页序逐个配对) ----
-                    // 层 hash == 对象 hash → 该对象未编辑 → 原对象**原地保留**(z 完美);
-                    // 已改/新建层无配对 → 删除其让出的原对象, 按层序追加重建(pdfium
-                    // 新建对象落末尾新流 = 渲染于保留内容之上, 所限)。旧聚合工程(单层
-                    // 多对象)hash 不匹配任何单对象 → 全部删除重建(等价旧行为)。
+                    // ---- (#2968 分段配对) curve 层 ↔ 页侧对象 按段 hash 匹配 ----
+                    // 段表: fcc_objsegs="objIdx:曲线数|..."(单对象层缺省=隐式一段整层,
+                    // 兼容旧 #2967 工程)。段总曲线数==层 curves.size()=对齐(用户只改
+                    // 值未增删曲线) → 逐段切子集算 hash 与页侧 captured 对象 hash 匹配
+                    // (段序=层序贪心, 多重集语义) → 该对象**原地保留**(z 完美); 不对齐
+                    // (增删曲线/多对象层无 segs=宿主未适配) → 整层不可配对: 覆盖对象全删,
+                    // 整层曲线按层序重建(内容零丢失)。旧逐对象层走隐式段=行为与 #2967
+                    // 逐位一致(层 hash==段 hash==对象 hash)。
+                    struct LayerSegs {
+                        bool aligned = false;          // 段结构可用且与层 curves 对齐
+                        std::vector<size_t> off, cnt;  // 各段曲线子集 [off, off+cnt)
+                        std::vector<bool> paired;      // 段配对状态(已配对段不重建)
+                    };
+                    std::map<const FccLayerIn*, LayerSegs> layerSegs;
                     std::vector<const FccLayerIn*> pairOf(infos.size(), nullptr);
-                    std::set<const FccLayerIn*> layerPaired;
                     for (const auto* l : git->second) {
-                        if (l->type != "curve") continue;
-                        uint64_t lh = pdffcc::fccCurvesQuantHash(l->curves);
-                        for (size_t k = 0; k < infos.size(); k++) {
-                            if (pairOf[k] || !infos[k].extractable || !infos[k].captured) continue;
-                            if (infos[k].hash == lh) { pairOf[k] = l; layerPaired.insert(l); break; }
+                        if (l->type != "curve" || !l->visible) continue;   // 隐藏层不配对(对象删)
+                        LayerSegs ls;
+                        std::vector<size_t> segCnt;
+                        {
+                            const std::string& s = l->objSegs;
+                            if (!s.empty()) {
+                                size_t q = 0;
+                                while (q < s.size()) {
+                                    size_t bar = s.find('|', q);
+                                    std::string item = s.substr(
+                                        q, bar == std::string::npos ? std::string::npos : bar - q);
+                                    size_t colon = item.find(':');
+                                    if (colon == std::string::npos) { segCnt.clear(); break; }
+                                    segCnt.push_back((size_t)strtoull(item.c_str() + colon + 1,
+                                                                       nullptr, 10));
+                                    if (bar == std::string::npos) break;
+                                    q = bar + 1;
+                                }
+                            } else if (l->objIdx.size() == 1) {   // 旧单对象层: 隐式一段
+                                segCnt.push_back(l->curves.size());
+                            }
                         }
+                        size_t total = 0;
+                        for (size_t c : segCnt) total += c;
+                        ls.aligned = !segCnt.empty() && total == l->curves.size();
+                        if (ls.aligned) {
+                            size_t off = 0;
+                            ls.paired.assign(segCnt.size(), false);
+                            for (size_t si = 0; si < segCnt.size(); si++) {
+                                std::vector<pdffcc::FccCurve> sub(
+                                    l->curves.begin() + off, l->curves.begin() + off + segCnt[si]);
+                                uint64_t sh = pdffcc::fccCurvesQuantHash(sub);
+                                for (size_t k = 0; k < infos.size(); k++) {
+                                    if (pairOf[k] || !infos[k].extractable || !infos[k].captured) continue;
+                                    if (infos[k].hash == sh) {
+                                        pairOf[k] = l;   // 该对象未编辑 → 原地保留
+                                        ls.paired[si] = true;
+                                        break;
+                                    }
+                                }
+                                ls.off.push_back(off);
+                                ls.cnt.push_back(segCnt[si]);
+                                off += segCnt[si];
+                            }
+                        }
+                        layerSegs[l] = std::move(ls);
                     }
                     // ---- (#2944图像层) 配对/编辑判定/像素解码(删除前完成; 解码失败 →
                     // 原对象回退保留不删) ----
@@ -919,8 +968,8 @@ bool writebackFccToPdf(const std::string& fccPath,
                         const ObjInfo& oi = infos[k];
                         if (!oi.extractable) continue;                 // middle: 永不删除
                         if (!oi.captured) continue;                    // 未捕获: 原样保留
-                        // (#2967) 与可见层逐对象配对成功 = 未编辑 → 原地保留(z 完美);
-                        // 层被隐藏/删除或曲线被改 → 删原对象(可见层在重建段按层序重写)
+                         // (#2968) 与可见层段配对成功 = 未编辑 → 原地保留(z 完美);
+                         // 层被隐藏/删除或段曲线被改/段失效 → 删原对象(可见层按段序重写)
                         if (pairOf[k] && pairOf[k]->visible) continue;
                         if (!FPDFPage_RemoveObject(pg, oi.obj)) { rebuildOk = false; break; }
                         stats.pathsRemoved++;
@@ -936,18 +985,39 @@ bool writebackFccToPdf(const std::string& fccPath,
                             FPDFPageObj_Destroy(obj);   // 失败销毁防泄漏(不落盘, 原子中止)
                             return false;
                         };
-                        // (#2967) 按层序(底→顶)重建**已改/新建**层(未编辑层的原对象已
-                        // 原地保留): 曲线 → 新路径对象; 图像(重建计划内) → 新图像对象。
-                        // 重建内容间相对 z 序 = 工程层序 = objIndex 升序。
+                        // (#2968 分段重建) 按层序(底→顶)重建**已改段/新建**层内容
+                        // (未配对段的原对象已删除; 已配对段原对象原地保留):
+                        // · 段对齐 → 仅未配对段(被改对象)按段序重建该段曲线;
+                        // · 段不对齐(用户增删曲线/无 segs 多对象层) → 整层曲线重建;
+                        // · 图像(重建计划内) → 新图像对象。重建内容间相对 z 序 =
+                        // 工程层序(段序)= objIndex 升序; pdfium 新建对象落末尾新流
+                        // = 渲染于保留内容之上(所限)。
                         for (const auto* l : git->second) {
                             if (!l->visible) continue;
                             if (l->type == "curve") {
                                 if (l->curves.empty()) continue;
-                                if (layerPaired.count(l)) continue;   // 未编辑: 原对象保留
-                                for (const auto& c : l->curves) {
-                                    FPDF_PAGEOBJECT obj = buildPathObject(c, wPt, hPt, dpi);
-                                    if (!obj || !insertOne(obj)) { rebuildOk = false; break; }
-                                    stats.objectsWritten++;
+                                LayerSegs noSegs;   // 未知层(防御) → 整层重建
+                                auto it = layerSegs.find(l);
+                                const LayerSegs& ls = (it != layerSegs.end()) ? it->second : noSegs;
+                                auto insertRange = [&](size_t from, size_t to) -> bool {
+                                    for (size_t ci = from; ci < to; ci++) {
+                                        FPDF_PAGEOBJECT obj = buildPathObject(l->curves[ci],
+                                                                              wPt, hPt, dpi);
+                                        if (!obj || !insertOne(obj)) return false;
+                                        stats.objectsWritten++;
+                                    }
+                                    return true;
+                                };
+                                if (!ls.aligned) {
+                                    if (!insertRange(0, l->curves.size())) { rebuildOk = false; break; }
+                                } else {
+                                    for (size_t si = 0; si < ls.paired.size(); si++) {
+                                        if (ls.paired[si]) continue;   // 未编辑: 原对象保留
+                                        if (!insertRange(ls.off[si], ls.off[si] + ls.cnt[si])) {
+                                            rebuildOk = false; break;
+                                        }
+                                    }
+                                    if (!rebuildOk) break;
                                 }
                             } else if (l->image) {
                                 auto ji = jobIdx.find(l);

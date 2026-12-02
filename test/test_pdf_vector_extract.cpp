@@ -3,9 +3,12 @@
 // 验证: 对象提取计数/FORM 递归矩阵/cm 变换/矩形检测/坐标归一化/背景剥离渲染/
 //       工程落盘→曲线重读闭环/metadata
 #include "../src/pdf_vector_extract.h"
+#include "../src/pdf_vec_internal.h"    // (#2968) objIsImage/objExtractable: 分段权威断言
 #include "../src/pdf_fcc_format.h"
+#include "../3rd/pdfium/include/fpdf_edit.h"   // (#2968) 顶层对象枚举
 #include <cstdio>
 #include <cmath>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -28,14 +31,17 @@ static bool hasAnchor(const std::vector<FccCurve>& cs, double x, double y, doubl
     return false;
 }
 
-// (#2967 z序断言) 带对象锚的层必须 fcc_objidx 单值且严格升序(=顶层 objIndex 升序)
+// (#2968 z序断言) 带锚层(分段合并): 组内 objIdx 严格升序(段覆盖对象序), 层间
+// 首值严格升序(= 组首 objIndex 升序 = PDF z 序, 严禁跨异类合并穿插)
 static bool stackOrderedByObjIdx(const std::vector<FccLayer>& layers, int page) {
     int prev = -1;
     for (const auto& l : layers) {
         if (page >= 0 && l.page != page) continue;
         if (l.objIdx.empty()) continue;
-        if (l.objIdx.size() != 1 || l.objIdx[0] <= prev) return false;
-        prev = l.objIdx[0];
+        for (size_t i = 1; i < l.objIdx.size(); i++)
+            if (l.objIdx[i] <= l.objIdx[i - 1]) return false;
+        if (l.objIdx[0] <= prev) return false;
+        prev = l.objIdx.back();
     }
     return true;
 }
@@ -44,26 +50,84 @@ static bool stackOrderedByObjIdx(const std::vector<FccLayerIn>& layers, int page
     for (const auto& l : layers) {
         if (page >= 0 && l.page != page) continue;
         if (l.objIdx.empty()) continue;
-        if (l.objIdx.size() != 1 || l.objIdx[0] <= prev) return false;
-        prev = l.objIdx[0];
+        for (size_t i = 1; i < l.objIdx.size(); i++)
+            if (l.objIdx[i] <= l.objIdx[i - 1]) return false;
+        if (l.objIdx[0] <= prev) return false;
+        prev = l.objIdx.back();
     }
     return true;
 }
 
-// (#2967) 逐对象层公共断言: curve/text 层单对象锚 + 层栈 objIndex 升序
-static void checkPerObjectLayers(const std::vector<FccLayer>& layers, int page,
-                                 const char* tag) {
-    bool anchorsOk = true;
+// (#2968 分段产层权威断言): PDFium 枚举构造期望可成层序列(CURVE/IMAGE/TEXT)的
+// 连续同类分段 → curve/text 层数=对应段数(IMAGE 逐对象一层)且各层 objIdx 组
+// 覆盖对象集与逐对象版完全相同(合并只减层数, 不丢不重不穿插)
+struct ExpSeg { int kind; std::vector<int> objs; };   // kind: 0=CURVE 1=IMAGE 2=TEXT
+static void expectedSegments(const std::string& pdf, int page, std::vector<ExpSeg>& out) {
+    out.clear();
+    FPDF_DOCUMENT d = FPDF_LoadDocument(pdf.c_str(), nullptr);
+    FPDF_PAGE pg = d ? FPDF_LoadPage(d, page) : nullptr;
+    if (!pg) { if (d) FPDF_CloseDocument(d); return; }
+    const int n = FPDFPage_CountObjects(pg);
+    std::vector<int> kind(n, -1);
+    for (int i = 0; i < n; i++) {
+        FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+        if (!o) continue;
+        if (pdfvec::objIsImage(o)) kind[i] = 1;
+        else if (FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_TEXT) kind[i] = 2;
+        else if (pdfvec::objExtractable(o)) kind[i] = 0;
+    }
+    for (int i = 0; i < n; i++) {
+        if (kind[i] < 0) continue;   // 不可成层(杂 FORM/SHADING): 留残底不产层
+        if (!out.empty() && out.back().kind == kind[i] && kind[i] != 1)
+            out.back().objs.push_back(i);   // 同类连续合并(IMAGE 除外)
+        else
+            out.push_back({kind[i], {i}});
+    }
+    FPDF_ClosePage(pg);
+    FPDF_CloseDocument(d);
+}
+
+// (#2968) 分段层公共断言: curve/text 层带锚 + 分段结构 == 期望段表
+static void checkSegmentLayers(const std::vector<FccLayer>& layers, int page,
+                               const std::string& pdf, const char* tag) {
+    bool anchored = true;
     for (const auto& l : layers) {
         if (l.page != page) continue;
-        if ((l.type == "curve" || l.type == "text") && l.objIdx.size() != 1) anchorsOk = false;
+        if ((l.type == "curve" || l.type == "text") && l.objIdx.empty()) anchored = false;
     }
-    CHECK(anchorsOk, "逐对象层单对象锚 fcc_objidx");
+    CHECK(anchored, "curve/text 层带对象锚 fcc_objidx(段 csv)");
     CHECK(stackOrderedByObjIdx(layers, page), tag);
+    // 层数=段数 + 组覆盖对象集=逐对象版
+    std::vector<ExpSeg> want;
+    expectedSegments(pdf, page, want);
+    size_t wantCurve = 0, wantText = 0, wantImg = 0;
+    std::vector<int> wantAll, gotAll;
+    for (const auto& s : want) {
+        if (s.kind == 0) wantCurve++;
+        else if (s.kind == 2) wantText++;
+        else wantImg++;
+        wantAll.insert(wantAll.end(), s.objs.begin(), s.objs.end());
+    }
+    size_t gotCurve = 0, gotText = 0, gotImg = 0;
+    for (const auto& l : layers) {
+        if (l.page != page && page >= 0) continue;
+        if (l.type == "curve") gotCurve++;
+        else if (l.type == "text") gotText++;
+        else if (l.image) gotImg++;
+        if (l.type == "curve" || l.type == "text" || l.image)
+            gotAll.insert(gotAll.end(), l.objIdx.begin(), l.objIdx.end());
+    }
+    CHECK(gotCurve == wantCurve, "curve 层数 = 连续 CURVE 段数(合并产层)");
+    CHECK(gotText == wantText, "text 层数 = 连续 TEXT 段数(合并产层)");
+    CHECK(gotImg == wantImg, "image 层数 = IMAGE 对象数(逐对象一层)");
+    std::sort(wantAll.begin(), wantAll.end());
+    std::sort(gotAll.begin(), gotAll.end());
+    CHECK(gotAll == wantAll, "层组覆盖对象集 = 全部可成层对象(与逐对象版一致, 不丢不重)");
 }
 
 int main() {
     printf("=== pdf_vector_extract 单测 ===\n");
+    pdfvec::ensurePdfiumInit();   // (#2968) expectedSegments 直调 PDFium 枚举
     std::string pdf = "test_vector.pdf";
     if (!std::filesystem::exists(pdf)) {
         printf("[SKIP] %s 不存在, 先运行 python test/gen_test_vector_pdf.py\n", pdf.c_str());
@@ -84,10 +148,11 @@ int main() {
 
     // 画布: 400x300pt @96dpi → 533x400px
     CHECK(proj.canvasW == 533 && proj.canvasH == 400, "canvas 533x400");
-    // (#2967 逐对象分层) 层栈(底→顶) = [残底 "P1 PDF 背景"] + 每可提取对象一层
-    // (矢量→"P1 矢量<i>" / TEXT→"P1 文本<i>", i=objIndex+1); 聚合"底层矢量/矢量"已废除
+    // (#2968 分段合并产层) 层栈(底→顶) = [残底 "P1 PDF 背景"] + 可成层对象 z 序列
+    // 的分段层: 连续 CURVE → "P{n} 矢量<首+1>[-<尾+1>]"(多对象名带范围); 连续 TEXT
+    // → "P{n} 文本<首+1>[-<尾+1>]"; IMAGE 逐对象一层
     CHECK(proj.layers[0].type == "normal" && !proj.layers[0].image &&
-          proj.layers[0].name == "P1 PDF 背景", "#2967 残底槽层位于层栈最底");
+          proj.layers[0].name == "P1 PDF 背景", "#2968 残底槽层位于层栈最底");
     size_t nCurve = 0, nText = 0;
     const FccLayer* bgL = nullptr; const FccLayer* txL = nullptr;
     for (const auto& l : proj.layers) {
@@ -95,13 +160,13 @@ int main() {
         else if (l.type == "text") { nText++; if (!txL) txL = &l; }
         else if (!l.image) bgL = &l;
     }
-    CHECK(nCurve >= 2, "#2967 每矢量对象独立 curve 层(聚合单层已废除)");
-    CHECK(nText >= 1, "#2967 每 TEXT 对象独立文本层(#2947)");
-    checkPerObjectLayers(proj.layers, 0, "#2967 z序断言: 层栈顺序=objIndex升序");
+    CHECK(nCurve >= 1, "#2968 curve 段层(连续同类合并)");
+    CHECK(nText >= 1, "#2968 text 段层(#2947 文本对象成层)");
+    checkSegmentLayers(proj.layers, 0, pdf, "#2968 z序断言: 层栈=组首objIndex升序");
     CHECK(bgL && bgL->name == "P1 PDF 背景", "transparent bg layer");
     CHECK(bgL && bgL->rgba.size() == (size_t)533 * 400 * 4, "bg rgba size");
     CHECK(txL && !txL->textboxes.empty() && txL->page == 0, "text layer present (#2947)");
-    CHECK(txL && txL->objIdx.size() == 1, "#2967 文本层单对象锚");
+    CHECK(txL && !txL->objIdx.empty(), "#2968 文本层带对象锚(段 csv)");
     // (#2944) 页归宿标注 + 命名含页 id 前缀
     bool pageOk = true, nameOk = true;
     for (const auto& l : proj.layers) {
@@ -117,7 +182,7 @@ int main() {
     CHECK(stats.pathsRemoved == 0, "background render strips nothing (#2951 same-source)");
     CHECK(stats.formObjects >= 1, "form recursed");
     size_t textLayers = nText;   // (#2947) TEXT 对象不再计入 ignored, 独立成文本层
-    // (#2967) 曲线按对象分散在各 curve 层 → 汇总供坐标/样式抽样
+    // (#2968) 曲线按段合并到 curve 段层 → 汇总供坐标/样式抽样(拼接序=对象序)
     std::vector<FccCurve> curves;
     for (const auto& l : proj.layers)
         if (l.type == "curve") curves.insert(curves.end(), l.curves.begin(), l.curves.end());
@@ -126,7 +191,7 @@ int main() {
     CHECK(fillN >= 4, "fill curves >= 4");
     CHECK(strokeN >= 5, "stroke curves >= 5");
     CHECK(stats.rects >= 4, "rects detected >= 4");
-    printf("  [info] #2967 curve层=%zu text层=%zu 曲线: fill=%zu stroke=%zu (共%zu)\n",
+    printf("  [info] #2968 curve段层=%zu text段层=%zu 曲线: fill=%zu stroke=%zu (共%zu)\n",
            nCurve, nText, fillN, strokeN, curves.size());
 
     // ---- 坐标抽样(归一化, y 翻转; 填充+描边合并在 under 层) ----
@@ -183,7 +248,7 @@ int main() {
     FccProjectIn in;
     CHECK(loadFccProjectCurves(fccPath, in), "reload project");
     CHECK(in.canvasW == 533 && in.canvasH == 400, "reload canvas");
-    // (#2967) 逐对象层落盘→重读往返: 层数/单对象锚/曲线总数/objIndex 升序全一致
+    // (#2968) 分段层落盘→重读往返: 层数/对象锚/曲线总数/objIndex 升序全一致
     size_t inCurveLayers = 0, inCurveTotal = 0;
     const FccLayerIn* rtext = nullptr;
     bool modeOk = true;
@@ -191,18 +256,26 @@ int main() {
         if (l.type == "curve") { inCurveLayers++; inCurveTotal += l.curves.size(); if (!l.vectorMode) modeOk = false; }
         else if (l.type == "text") rtext = &l;
     }
-    CHECK(in.layers.size() == proj.layers.size(), "#2967 reload 层数一致(逐对象)");
+    CHECK(in.layers.size() == proj.layers.size(), "#2968 reload 层数一致(分段)");
     CHECK(inCurveLayers == nCurve && inCurveTotal == curves.size(),
-          "#2967 reload 逐对象曲线总数一致");
+          "#2968 reload 分段曲线总数一致");
     CHECK(modeOk, "reload vector mode");
-    CHECK(stackOrderedByObjIdx(in.layers, 0), "#2967 z序断言: reload 层栈=objIndex升序(锚往返)");
-    {   // (#2967) 逐对象锚往返: curve/text 层 objIdx 序列两侧一致
+    CHECK(stackOrderedByObjIdx(in.layers, 0), "#2968 z序断言: reload 层栈=组首objIndex升序(锚往返)");
+    {   // (#2968) 对象锚+分段表往返: curve/text 层 objIdx/objSegs 序列两侧一致
         std::vector<int> a, b;
-        for (const auto& l : proj.layers) if (l.type == "curve" || l.type == "text")
-            for (int v : l.objIdx) a.push_back(v);
-        for (const auto& l : in.layers) if (l.type == "curve" || l.type == "text")
-            for (int v : l.objIdx) b.push_back(v);
-        CHECK(a == b && !a.empty(), "#2967 fcc_objidx 逐对象锚往返一致");
+        std::vector<std::string> sa, sb;
+        for (const auto& l : proj.layers) {
+            if (l.type != "curve") continue;
+            a.insert(a.end(), l.objIdx.begin(), l.objIdx.end());
+            if (!l.objSegs.empty()) sa.push_back(l.objSegs);
+        }
+        for (const auto& l : in.layers) {
+            if (l.type != "curve") continue;
+            b.insert(b.end(), l.objIdx.begin(), l.objIdx.end());
+            if (!l.objSegs.empty()) sb.push_back(l.objSegs);
+        }
+        CHECK(a == b && !a.empty(), "#2968 fcc_objidx 分段锚往返一致");
+        CHECK(sa == sb && !sa.empty(), "#2968 fcc_objsegs 分段表往返一致(objIdx:cnt|...)");
     }
     CHECK(rtext && !rtext->textboxes.empty(), "reload text layer content (#2947)");
     // metadata(键名 fcc_edit_source — 宿主写回钩子识别键)
@@ -325,6 +398,50 @@ int main() {
                   th.size() == (size_t)tw * thh * 4, "#2960 thumbnail honors maxDim");
             printf("  [info] #2960 thumb=%dx%d\n", tw, thh);
         }
+    }
+
+    // ---- (#2968) test.pdf 分层合并降层数断言: P1 逐对象版 29 层(bg+28 对象) →
+    // 分段合并后 bg + 2 曲线段 + 2 文本段 + 3 图像 = 8 层, 各段 objIndex 集合精确 ----
+    if (std::filesystem::exists("test.pdf")) {
+        FccProject tp; ExtractStats tts;
+        CHECK(extractPdfPage("test.pdf", 0, tp, opt, &tts), "#2968 test.pdf 提取");
+        size_t nBg = 0, nC = 0, nT = 0, nI = 0;
+        std::vector<const FccLayer*> segs;
+        for (const auto& l : tp.layers) {
+            if (l.type == "curve") { nC++; segs.push_back(&l); }
+            else if (l.type == "text") { nT++; segs.push_back(&l); }
+            else if (l.image) nI++;
+            else nBg++;
+        }
+        printf("  [info] #2968 test.pdf P1: bg=%zu curve段=%zu text段=%zu image=%zu 总层=%zu\n",
+               nBg, nC, nT, nI, tp.layers.size());
+        CHECK(tp.layers.size() == 8, "#2968 P1 分段合并后 8 层(逐对象版 29)");
+        CHECK(nBg == 1 && nC == 2 && nT == 2 && nI == 3,
+              "#2968 P1 = bg + 2曲线段 + 2文本段 + 3图像(≈8 层而非 29)");
+        // 各段 objIndex 集合精确(生成序: 8 fill → 4 text → img → 8 stroke → img → img → 5 text)
+        CHECK(segs.size() == 4, "#2968 分段层(曲线/文本)共 4 层");
+        if (segs.size() == 4) {
+            std::vector<int> s0 = {0,1,2,3,4,5,6,7}, s1 = {8,9,10,11},
+                             s2 = {13,14,15,16,17,18,19,20}, s3 = {23,24,25,26,27};
+            CHECK(segs[0]->type == "curve" && segs[0]->objIdx == s0 &&
+                  segs[0]->name == "P1 矢量1-8", "#2968 段1 objIdx 集合+层名(矢量1-8)");
+            CHECK(segs[1]->type == "text" && segs[1]->objIdx == s1 &&
+                  segs[1]->name == "P1 文本9-12", "#2968 段2 objIdx 集合+层名(文本9-12)");
+            CHECK(segs[2]->type == "curve" && segs[2]->objIdx == s2 &&
+                  segs[2]->name == "P1 矢量14-21", "#2968 段3 objIdx 集合+层名(矢量14-21)");
+            CHECK(segs[3]->type == "text" && segs[3]->objIdx == s3 &&
+                  segs[3]->name == "P1 文本24-28", "#2968 段4 objIdx 集合+层名(文本24-28)");
+            // curve 层带分段表(每对象 1 曲线): "0:1|1:1|..."
+            CHECK(segs[0]->objSegs.find("0:1|1:1|") == 0 && !segs[2]->objSegs.empty(),
+                  "#2968 fcc_objsegs 分段表(逐对象曲线数)");
+            // 图像层锚: obj12/21/22
+            std::vector<int> imgAnchors;
+            for (const auto& l : tp.layers) if (l.image) imgAnchors.push_back(l.objIdx[0]);
+            CHECK(imgAnchors == (std::vector<int>{12, 21, 22}),
+                  "#2968 图像层逐对象锚 12/21/22(IMAGE 打断分段)");
+        }
+    } else {
+        printf("[SKIP] test.pdf 不存在, 先运行 python test/gen_test_layered_pdf.py\n");
     }
 
     // ---- 空页/坏文件容错 ----

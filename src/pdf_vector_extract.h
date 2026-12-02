@@ -38,15 +38,21 @@ struct ExtractOptions {
     bool includeBackground = true;  // 背景位图层(剥离矢量后渲染)
 };
 
-// PDF 页 → FccProject。(#2967 逐对象分层, 根治聚合层 z 穿插) 层栈(底→顶)=
-// [残底 "P{n} PDF 背景"(整页同源渲染)] + 该页顶层对象按 objIndex 升序**每对象一层**:
-//   PATH/全 PATH FORM → curve 层 "P{n} 矢量<i>"(含该对象全部曲线, fcc_objidx=<i>)
-//   IMAGE XObject    → normal 像素层 "P{n} 图像<i>"(原生位图+摆放, fcc_objidx=<i>)
-//   顶层 TEXT        → text 层 "P{n} 文本<i>"(含该对象全部 run, fcc_objidx=<i>)
-//   i = objIndex+1(名字即 z 序); 不可提取对象(含杂 FORM/SHADING/提取失败 IMAGE)不产层,
-//   只留在残底。坐标: PDF pt(左下原点 y↑) → 归一化 [0,1] y↓; page=0-based 归宿属性。
+// PDF 页 → FccProject。(#2968 同类连续分段合并产层, 根治 #15115 层过多) 层栈(底→顶)
+// = [残底 "P{n} PDF 背景"(整页同源渲染)] + 该页**可成层**顶层对象按 objIndex 升序
+// 归并为 z 序列后的分段层(每层宿主侧仅一张 stratum 纹理+一次绘制):
+//   IMAGE XObject   → 逐对象一层 normal 像素层 "P{n} 图像<i>"(不合并, fcc_objidx=<i>)
+//   连续 CURVE 段   → 一个 curve 层 "P{n} 矢量<first+1>"(段多对象名带范围
+//                     "<first+1>-<last+1>"; curves=各对象曲线按 objIndex 序拼接,
+//                     fcc_objidx=组内对象序 csv, fcc_objsegs="objIdx:曲线数|...")
+//   连续 TEXT 段    → 一个 text 层 "P{n} 文本<first+1>"(范围名同上; textboxes=
+//                     各对象 run 汇总, srcRuns.objIndex 逐 run 保留)
+//   被 IMAGE/异类打断另起一组 → 层栈=组首 objIdx 升序=PDF z 序, 严禁跨异类合并穿插;
+//   i = objIndex+1; 不可成层对象(含杂 FORM/SHADING/提取失败 IMAGE)不产层, 只留残底。
+//   坐标: PDF pt(左下原点 y↑) → 归一化 [0,1] y↓; page=0-based 归宿属性。
 //   metadata: {"fcc_edit_source","pdf_page","pdf_dpi","pdf_canvas_pt_*","pdf_page_sigs",
-//   "pdf_obj_sigs","pdf_img_sigs"} 写回闭环用(pdf_obj_sigs=逐对象曲线 hash, objIndex 升序)
+//   "pdf_obj_sigs","pdf_img_sigs","pdf_text_sigs"} 写回闭环用(pdf_obj_sigs=逐对象曲线
+//   hash, objIndex 升序 — 与层分段结构无关, 逐对象基线口径不变)
 // 失败返回 false(outProj 可能部分填充, 调用方应弃用)
 bool extractPdfPage(const std::string& pdfPath, int pageIndex,
                     pdffcc::FccProject& outProj,
