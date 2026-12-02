@@ -8,11 +8,13 @@
 #include "../api/fcc_plugin_api.h"
 
 #include <windows.h>
+#include <psapi.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
 #include <cstring>
 #include <string>
+#include <chrono>
 
 // ---------- stub host API ----------
 static bool s_formatRegistered = false;
@@ -272,6 +274,86 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 页键语义 (#2965 缩略图快路径): 无页键 == "#p0"(首页), "#p1" 必不同 ----
+    if (ff->create_thumbnail) {
+        uint8_t* a = nullptr; uint8_t* b = nullptr; uint8_t* c = nullptr;
+        int aw = 0, ah = 0, bw = 0, bh = 0, cw = 0, ch = 0;
+        const std::string key0 = std::string(pdfPath) + "#p0";
+        const std::string key1 = std::string(pdfPath) + "#p1";
+        const bool okA = ff->create_thumbnail(pdfPath, &a, &aw, &ah, 256);
+        const bool okB = ff->create_thumbnail(key0.c_str(), &b, &bw, &bh, 256);
+        const bool okC = ff->create_thumbnail(key1.c_str(), &c, &cw, &ch, 256);
+        if (!okA || !okB || !okC) {
+            printf("FAIL: create_thumbnail 页键调用失败\n"); ++failed;
+        } else if (aw != bw || ah != bh ||
+                   memcmp(a, b, (size_t)aw * ah * 4) != 0) {
+            printf("FAIL: 无页键缩略图与 #p0 不一致 (默认出图非首页)\n"); ++failed;
+        } else {
+            printf("[OK] create_thumbnail 无页键 == #p0 (%dx%d 逐像素一致)\n", aw, ah);
+        }
+        if (okA && okC && aw == cw && ah == ch &&
+            memcmp(a, c, (size_t)aw * ah * 4) == 0) {
+            printf("FAIL: #p0 与 #p1 缩略图逐像素相同 (未按目标页渲染)\n"); ++failed;
+        } else if (okC) {
+            printf("[OK] #p1 缩略图与首页不同 (%dx%d)\n", cw, ch);
+        }
+        ff->free_pixels(a); ff->free_pixels(b); ff->free_pixels(c);
+    }
+
+    // ---- 尺度钳制 (#2962 新口径 maxDim≤2048): 输出不得超过 150DPI 等效尺寸 ----
+    if (ff->create_thumbnail && ff->decode_image) {
+        uint8_t* t = nullptr; int tw = 0, th = 0;
+        uint8_t* d = nullptr; int dw = 0, dh = 0, ow = 0, oh = 0;
+        if (!ff->create_thumbnail(pdfPath, &t, &tw, &th, 2048) || !t) {
+            printf("FAIL: create_thumbnail(2048)\n"); ++failed;
+        } else if (!ff->decode_image(pdfPath, &d, &dw, &dh, &ow, &oh) || !d) {
+            printf("FAIL: decode_image 参照失败\n"); ++failed;
+        } else if (tw > dw || th > dh) {
+            printf("FAIL: 缩略图 %dx%d 超过 150DPI 等效 %dx%d (放大做无用功)\n",
+                   tw, th, dw, dh);
+            ++failed;
+        } else {
+            printf("[OK] create_thumbnail(2048)=%dx%d ≤ 150DPI 等效 %dx%d (钳制生效)\n",
+                   tw, th, dw, dh);
+        }
+        ff->free_pixels(t); ff->free_pixels(d);
+    }
+
+    // ---- 耗时基准 (#2965 轻量化验收: 改动前后对比数据) ----
+    {
+        using clk = std::chrono::steady_clock;
+        auto msOf = [](clk::time_point t0) {
+            return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        };
+        double pcBest = 1e9, thBest = 1e9, dcBest = 1e9;
+        auto keepMin = [](double& best, double v) { if (v < best) best = v; };
+        for (int i = 0; i < 5; ++i) {
+            auto t0 = clk::now();
+            if (ff->page_count) ff->page_count(pdfPath);
+            keepMin(pcBest, msOf(t0));
+        }
+        for (int i = 0; i < 3; ++i) {
+            uint8_t* t = nullptr; int tw = 0, th = 0;
+            auto t0 = clk::now();
+            const bool ok = ff->create_thumbnail &&
+                            ff->create_thumbnail(pdfPath, &t, &tw, &th, 256);
+            const double dt = msOf(t0);
+            if (ok && t) ff->free_pixels(t);
+            keepMin(thBest, dt);
+        }
+        for (int i = 0; i < 3; ++i) {
+            uint8_t* p = nullptr; int w = 0, h = 0, ow = 0, oh = 0;
+            auto t0 = clk::now();
+            const bool ok = ff->decode_image &&
+                            ff->decode_image(pdfPath, &p, &w, &h, &ow, &oh);
+            const double dt = msOf(t0);
+            if (ok && p) ff->free_pixels(p);
+            keepMin(dcBest, dt);
+        }
+        printf("[bench] page_count=%.1fms  create_thumbnail(256)=%.1fms  "
+               "decode_image(150DPI)=%.1fms\n", pcBest, thBest, dcBest);
+    }
+
     // ---- 翻页管线: update(文件感知) → keybind(翻页渲染) → override 推送 ----
     // (#2941 翻页渲染异步化: 任务投递后台线程) → 每步后轮询 update 收割推送
     auto pump = [&](int ms) {
@@ -341,6 +423,21 @@ int main(int argc, char** argv) {
     }
     free(s_overridePix);
     s_overridePix = nullptr;
+
+    // ---- 峰值工作集 (#2965 惰性加载验收: 整档读入内存 vs 按需分块读) ----
+    {
+        auto k32GetMem = (BOOL (WINAPI*)(HANDLE, PROCESS_MEMORY_COUNTERS*, DWORD))
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        pmc.cb = sizeof(pmc);
+        WIN32_FILE_ATTRIBUTE_DATA fa = {};
+        const double fileMb = GetFileAttributesExA(pdfPath, GetFileExInfoStandard, &fa)
+            ? ((double)fa.nFileSizeHigh * 4294967296.0 + (double)fa.nFileSizeLow) / 1048576.0
+            : -1.0;
+        if (k32GetMem && k32GetMem(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            printf("[mem] peak_working_set=%.1fMB (pdf=%.1fMB)\n",
+                   pmc.PeakWorkingSetSize / 1048576.0, fileMb);
+    }
 
     // ---- shutdown ----
     if (api->shutdown) api->shutdown();
