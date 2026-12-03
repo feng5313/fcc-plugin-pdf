@@ -7,7 +7,9 @@
 #include "pdf_paths.h"
 #include "fpdf_text.h"
 #include "fpdf_edit.h"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <mutex>
 
@@ -238,6 +240,379 @@ TextBox runToTextBox(const ExtractedRun& r, double wPt, double hPt, double dpi) 
     b.srcRuns.push_back(src);
     b.originHash = textBoxQuantHash(b);   // 提取基线(未编辑判定: 签名未变)
     return b;
+}
+
+// ---------------------------------------------------------------- (#2995) 行级聚合
+namespace {
+
+// D 断开的标点跟随例外: next 首字符=后随标点(，。、；：！？）》」』】"’…—) /
+// cur 末字符=前引标点(（《「『【"') — 大间隙但语义连续不断开
+bool isTrailPunct(uint32_t cp) {
+    switch (cp) {
+        case 0xFF0C: case 0x3002: case 0x3001: case 0xFF1B: case 0xFF1A:
+        case 0xFF01: case 0xFF1F: case 0xFF09: case 0x300B: case 0x300D:
+        case 0x300F: case 0x3011: case 0x201D: case 0x2019: case 0x2026:
+        case 0x2014: return true;
+        default: return false;
+    }
+}
+bool isLeadPunct(uint32_t cp) {
+    switch (cp) {
+        case 0xFF08: case 0x300A: case 0x300C: case 0x300E:
+        case 0x3010: case 0x201C: case 0x2018: return true;
+        default: return false;
+    }
+}
+// E 空格插入条件字符域: 可见 ASCII(0x21-0x7E)
+bool isAsciiVisible(uint32_t cp) { return cp >= 0x21 && cp <= 0x7E; }
+
+// (#2995) 有效字号(pt): PDFium 对 Type0/矩阵缩放字体可能回报 1.0 等失真值
+// (test3.pdf 实测 ink 高 12pt 回报 1pt → 全部字号相关阈值失真 ~12×)。
+// 回报 ≥4pt 视为可信; 否则用 run ink 高度兜底(全角字 ≈ em, 行内阈值足够稳)。
+// 只用于聚合阈值与框 fontSizePx(渲染尺寸), 不改 ExtractedRun.fontSizePt
+// (runQuantHash/srcRuns 写回配对口径不动)。
+double effSizePt(const ExtractedRun& r) {
+    const double ink = r.t - r.b;
+    if ((double)r.fontSizePt >= 4.0) return (double)r.fontSizePt;
+    return ink > 0 ? ink : (double)r.fontSizePt;
+}
+
+// C: 相邻两 run 样式一致才可并(不一致=断开)
+bool styleJoinable(const ExtractedRun& a, const ExtractedRun& b) {
+    if (a.familyName != b.familyName || a.baseFontName != b.baseFontName) return false;
+    if (std::abs((double)a.fontSizePt - (double)b.fontSizePt) > 0.6) return false;
+    if (memcmp(a.fill, b.fill, 4) != 0) return false;
+    if (a.italic != b.italic || a.bold != b.bold || a.weight != b.weight) return false;
+    if (a.renderMode != b.renderMode) return false;
+    if (std::abs((double)a.strokeWidth - (double)b.strokeWidth) > 1e-6) return false;
+    return true;
+}
+
+} // namespace
+
+std::vector<TextBox> runsToTextBoxes(const std::vector<ExtractedRun>& runs,
+                                     double wPt, double hPt, double dpi) {
+    std::vector<TextBox> out;
+    if (wPt <= 0 || hPt <= 0) return out;
+
+    // 分流: 旋转(|angleRad|>1e-6)/缺 origin 的 run 独立成框不参与聚合(runToTextBox
+    // 同款: 旋转 transform 保留/无 OG 锚); 轴向含 origin 的入池按行聚合
+    std::vector<const ExtractedRun*> indep, pool;
+    for (const auto& r : runs) {
+        const bool aggregable = !r.cps.empty() && !r.ox.empty() && !r.oy.empty() &&
+                                std::abs(r.angleRad) < 1e-6f;
+        (aggregable ? pool : indep).push_back(&r);
+    }
+
+    // A: 行分组 — 首字符基线 oy[0] 升序, 相邻 |Δoy| <= 0.15*min(两 run 有效字号)(pt) 同组
+    std::stable_sort(pool.begin(), pool.end(),
+                     [](const ExtractedRun* a, const ExtractedRun* b) {
+                         return a->oy[0] < b->oy[0];
+                     });
+    std::vector<std::vector<const ExtractedRun*>> lines;
+    for (const ExtractedRun* r : pool) {
+        if (!lines.empty()) {
+            const ExtractedRun* prev = lines.back().back();
+            const double d = std::abs((double)r->oy[0] - (double)prev->oy[0]);
+            if (d <= 0.15 * std::min(effSizePt(*r), effSizePt(*prev))) {
+                lines.back().push_back(r);
+                continue;
+            }
+        }
+        lines.push_back(std::vector<const ExtractedRun*>{r});
+    }
+
+    // 段(一框) = 行内排序 + C/D 切分 + E 拼接
+    struct Seg { std::vector<const ExtractedRun*> m; std::string text; };
+    std::vector<Seg> segs;
+    for (auto& ln : lines) {
+        // B: 行内按 ink 左缘 l 升序
+        std::stable_sort(ln.begin(), ln.end(),
+                         [](const ExtractedRun* a, const ExtractedRun* b) { return a->l < b->l; });
+        Seg cur;
+        cur.m.push_back(ln[0]);
+        cur.text = cpsToUtf8(ln[0]->cps);
+        for (size_t q = 1; q < ln.size(); q++) {
+            const ExtractedRun* prev = cur.m.back();   // 相邻 = 当前段末成员
+            const ExtractedRun* nxt = ln[q];
+            const double fsMin = std::min(effSizePt(*prev), effSizePt(*nxt));
+            const double gap = nxt->l - prev->r;
+            // C: 样式一致才可并
+            bool join = styleJoinable(*prev, *nxt);
+            if (join && gap > 2.0 * fsMin) {   // D: 大间隙断开(标点跟随例外)
+                join = gap <= 4.0 * fsMin &&
+                       (isTrailPunct(nxt->cps.front()) || isLeadPunct(prev->cps.back()));
+            }
+            if (!join) {   // 断开 → 当前段收口, next 另起新段
+                segs.push_back(std::move(cur));
+                cur.m.clear();
+                cur.text.clear();
+                cur.m.push_back(nxt);
+                cur.text = cpsToUtf8(nxt->cps);
+                continue;
+            }
+            // E: 段内拼接(边界两字符均为可见 ASCII 且间隙明显 → 补一空格)
+            if (gap > 0.30 * fsMin && isAsciiVisible(prev->cps.back()) &&
+                isAsciiVisible(nxt->cps.front()))
+                cur.text += ' ';
+            cur.text += cpsToUtf8(nxt->cps);
+            cur.m.push_back(nxt);
+        }
+        segs.push_back(std::move(cur));
+    }
+
+    // 独立框: runToTextBox 同款(旋转 transform / 无 OG 锚)
+    for (const ExtractedRun* r : indep)
+        out.push_back(runToTextBox(*r, wPt, hPt, dpi));
+
+    // 行框(段=一行): 换算/描边与 runToTextBox 同款; 样式取首成员(段内样式一致);
+    // OG 锚 = x 最小成员(行序首 = l 最小); first=行首成员(段落④样式比对源)
+    struct LineBox { TextBox box; const ExtractedRun* first; };
+    std::vector<LineBox> lbs;
+    for (const Seg& s : segs) {
+        TextBox b;
+        const ExtractedRun* og = s.m[0];
+        double lMin = s.m[0]->l, rMax = s.m[0]->r, bMin = s.m[0]->b, tMax = s.m[0]->t;
+        for (const ExtractedRun* r : s.m) {
+            if (r->l < lMin) { lMin = r->l; og = r; }
+            if (r->r > rMax) rMax = r->r;
+            if (r->b < bMin) bMin = r->b;
+            if (r->t > tMax) tMax = r->t;
+        }
+        b.x = (float)(lMin / wPt);
+        b.y = (float)(1.0 - tMax / hPt);          // PDF y↑ → 画布 y↓
+        b.w = (float)((rMax - lMin) / wPt);
+        b.h = (float)((tMax - bMin) / wPt);
+        b.text = s.text;
+        const ExtractedRun& fr = *s.m[0];   // 首成员样式
+        b.fontFamily = fr.familyName.empty() ? fr.baseFontName : fr.familyName;
+        {
+            // 渲染字号: 回报可信(≥4pt)用回报; 失真用段 union ink 高(≈em;
+            // 单字符 ink≈0.72em 偏小, 段级含高矮字并集更接近 em)
+            const double fsPt = (double)fr.fontSizePt >= 4.0
+                ? (double)fr.fontSizePt : (tMax - bMin);
+            b.fontSizePx = (float)(fsPt * dpi / 72.0);
+        }
+        memcpy(b.color, fr.fill, 4);
+        b.italic = fr.italic ? 1 : 0;
+        b.bold = fr.bold ? 1 : 0;
+        b.weight = fr.weight;
+        // 加边(描边渲染模式): 宽度/颜色还原(runToTextBox 同款)
+        if (fr.renderMode == 1 || fr.renderMode == 2 || fr.renderMode == 5 || fr.renderMode == 6) {
+            b.outlineWidthPx = (float)((double)fr.strokeWidth * dpi / 72.0);
+            memcpy(b.outlineColor, fr.stroke, 4);
+        }
+        // OG 锚(段内成员全轴向含 origin → 恒有效; runToTextBox 口径)
+        b.originX = (float)(og->ox[0] / wPt);
+        b.baselineY = (float)(1.0 - og->oy[0] / hPt);
+        // srcRuns 按成员 objIndex 升序(写回逐对象配对锚)
+        std::vector<const ExtractedRun*> byObj(s.m);
+        std::sort(byObj.begin(), byObj.end(),
+                  [](const ExtractedRun* a, const ExtractedRun* b) {
+                      return a->objIndex < b->objIndex;
+                  });
+        for (const ExtractedRun* r : byObj) {
+            TextRunSrc src;
+            src.objIndex = r->objIndex;
+            src.hash = r->hash;
+            b.srcRuns.push_back(src);
+        }
+        b.originHash = textBoxQuantHash(b);   // 提取基线(未编辑判定)
+        lbs.push_back(LineBox{std::move(b), s.m[0]});
+    }
+
+    // (#2995 风主#15216) 段落聚合: 行框先归并为**视觉行**(基线差 <= 0.15*min
+    // 有效字号 → 同行; 行内多段=样式C/大间隙D断开产物, 段间基线同/ink顶抖动),
+    // 段落链以视觉行为单位(段级(y,x)链会把"上一行右段"对"下一行左段"产生假性
+    // 左缘差 → 误断)。规则: ①垂直 gap=下行框顶y-当前行框底y ∈[0.05,0.75]×
+    // 当前行高(行高=框高)可并入, 负或>0.75×行高断开(空行/段间); ②左缘 x 差>
+    // 2.5×min字号断开(列/表格); ③行高变化>15%断开; ④样式不同断开; ⑤单段行数
+    // 上限 40
+    std::vector<size_t> byBase(lbs.size());
+    for (size_t q = 0; q < lbs.size(); q++) byBase[q] = q;
+    std::stable_sort(byBase.begin(), byBase.end(), [&](size_t a, size_t b) {
+        return lbs[a].box.baselineY < lbs[b].box.baselineY;
+    });
+    struct Row { std::vector<size_t> segs; };   // 视觉行(段索引, 组内 x 升序)
+    std::vector<Row> rows;
+    for (size_t qi : byBase) {
+        if (!rows.empty()) {
+            const size_t pi = rows.back().segs.back();
+            // 基线差归一化 → pt(与字号阈值同单位)
+            const double d = std::fabs((double)lbs[qi].box.baselineY -
+                                       (double)lbs[pi].box.baselineY) * hPt;
+            if (d <= 0.15 * std::min(effSizePt(*lbs[qi].first), effSizePt(*lbs[pi].first))) {
+                rows.back().segs.push_back(qi);
+                continue;
+            }
+        }
+        rows.push_back(Row{{qi}});
+    }
+    for (auto& r : rows)
+        std::stable_sort(r.segs.begin(), r.segs.end(), [&](size_t a, size_t b) {
+            return lbs[a].box.x < lbs[b].box.x;
+        });
+    // 行内再按 x 间隙切子行(D 同口径 2×有效字号): 页边距页码/列分隔/宽字距
+    // 标题 → 独立子行(不混入行文本; ①负间隙使边界元素自成框)
+    {
+        std::vector<Row> split;
+        for (auto& r : rows) {
+            size_t start = 0;
+            for (size_t si = 1; si < r.segs.size(); si++) {
+                const TextBox& p = lbs[r.segs[si - 1]].box;
+                const TextBox& t = lbs[r.segs[si]].box;
+                const double gPt = ((double)t.x - ((double)p.x + (double)p.w)) * wPt;
+                const double fsMin = std::min(effSizePt(*lbs[r.segs[si]].first),
+                                              effSizePt(*lbs[r.segs[si - 1]].first));
+                if (gPt > 2.0 * fsMin) {
+                    Row nr;
+                    nr.segs.assign(r.segs.begin() + start, r.segs.begin() + si);
+                    split.push_back(std::move(nr));
+                    start = si;
+                }
+            }
+            Row nr;
+            nr.segs.assign(r.segs.begin() + start, r.segs.end());
+            split.push_back(std::move(nr));
+        }
+        rows = std::move(split);
+    }
+    // 视觉行几何(段 union)+样式源(左缘段首成员)+基线(左缘段口径)
+    struct RowBox {
+        double x = 0, y = 0, x2 = 0, y2 = 0;    // union 边界(归一化, y↓)
+        const ExtractedRun* first = nullptr;    // 左缘段首成员(④样式/字号比对源)
+        float baseline = 0;                     // 行基线
+    };
+    std::vector<RowBox> rb(rows.size());
+    for (size_t k = 0; k < rows.size(); k++) {
+        RowBox& o = rb[k];
+        const TextBox& f0 = lbs[rows[k].segs[0]].box;
+        o.x = f0.x; o.y = f0.y; o.x2 = f0.x + f0.w; o.y2 = f0.y + f0.h;
+        o.first = lbs[rows[k].segs[0]].first;
+        o.baseline = f0.baselineY;
+        for (size_t si : rows[k].segs) {
+            const TextBox& t = lbs[si].box;
+            if (t.x < o.x) o.x = t.x;
+            if (t.y < o.y) o.y = t.y;
+            if (t.x + t.w > o.x2) o.x2 = t.x + t.w;
+            if (t.y + t.h > o.y2) o.y2 = t.y + t.h;
+        }
+    }
+    // 段落 = 视觉行链(①②③④⑤ 逐对判定)
+    std::vector<std::vector<size_t>> paras;
+    for (size_t k = 0; k < rows.size(); k++) {
+        bool join = false;
+        if (!paras.empty() && paras.back().size() < 40) {   // ⑤ 行数上限
+            const RowBox& a = rb[paras.back().back()];      // 当前行(段末)
+            const RowBox& c = rb[k];                        // 下一行
+            const double aH = a.y2 - a.y, cH = c.y2 - c.y;
+            const double gap = c.y - a.y2;
+            const double xDiffPt = std::abs(c.x - a.x) * wPt;
+            const double fsMinPt = std::min(effSizePt(*a.first), effSizePt(*c.first));
+            join = gap >= 0.05 * aH && gap <= 0.75 * aH &&       // ①
+                   xDiffPt <= 2.5 * fsMinPt &&                   // ②
+                   (c.x - a.x) * wPt <= 0.6 * fsMinPt &&         // ②b 首行缩进=新段起点
+                   std::abs(cH - aH) <= 0.15 * aH &&             // ③
+                   styleJoinable(*a.first, *c.first);            // ④
+        }
+        if (join) paras.back().push_back(k);
+        else paras.push_back(std::vector<size_t>{k});
+    }
+
+    // ASCII 可见字符判定(UTF-8: 多字节任意字节 >= 0x80 → 非 ASCII)
+    auto asciiVis = [](unsigned char c) { return c >= 0x21 && c <= 0x7E; };
+    for (const auto& para : paras) {
+        if (para.size() == 1) {   // 单视觉行(无可并行): 维持行聚合结果(段原样)
+            for (size_t si : rows[para[0]].segs)
+                out.push_back(std::move(lbs[si].box));
+            continue;
+        }
+        // 段落框: x/y/w/h=全段 union; text=行间 \n 连接(行内段拼接, 段间明显
+        // 间隙且边界字符均 ASCII 可见 → 补一空格, 同 E 口径); 样式取首行左缘段;
+        // OG 锚=首行左缘段首字符(x 最小)origin; srcRuns=全部行段成员 objIndex
+        // 升序; LH=实测行高(相邻行基线差均值 px)/字号 px(精确值, 钳制镜像宿主解析域)
+        TextBox b;
+        const RowBox& f = rb[para[0]];
+        const TextBox& f0 = lbs[rows[para[0]].segs[0]].box;   // 首行左缘段(样式/OG)
+        double xMin = f.x, xMax = f.x2, yMin = f.y, yMax = f.y2;
+        std::string text;
+        double pitchSum = 0;   // 相邻行基线差(y↓, 下方行为正)累计
+        for (size_t ri = 0; ri < para.size(); ri++) {
+            const auto& segs = rows[para[ri]].segs;
+            if (ri) {
+                text += '\n';
+                pitchSum += (double)rb[para[ri]].baseline - (double)rb[para[ri - 1]].baseline;
+            }
+            for (size_t si = 0; si < segs.size(); si++) {
+                const TextBox& t = lbs[segs[si]].box;
+                if (si) {   // 行内段间拼接(空格判定同 E 口径)
+                    const TextBox& p = lbs[segs[si - 1]].box;
+                    const double gPt = ((double)t.x - ((double)p.x + (double)p.w)) * wPt;
+                    const double fsMin = std::min(effSizePt(*lbs[segs[si]].first),
+                                                  effSizePt(*lbs[segs[si - 1]].first));
+                    if (gPt > 0.30 * fsMin && !p.text.empty() && !t.text.empty() &&
+                        asciiVis((unsigned char)p.text.back()) &&
+                        asciiVis((unsigned char)t.text.front()))
+                        text += ' ';
+                }
+                text += t.text;
+            }
+            const RowBox& o = rb[para[ri]];
+            if (o.x < xMin) xMin = o.x;
+            if (o.x2 > xMax) xMax = o.x2;
+            if (o.y < yMin) yMin = o.y;
+            if (o.y2 > yMax) yMax = o.y2;
+        }
+        b.x = (float)xMin;
+        b.y = (float)yMin;
+        b.w = (float)(xMax - xMin);
+        b.h = (float)(yMax - yMin);
+        b.text = std::move(text);
+        b.fontFamily = f0.fontFamily;
+        {
+            // 段落渲染字号: 回报可信取首段首成员; 失真用首行 union ink 高(≈em,
+            // 单字符 ink≈0.72em 偏小 — 行级并集更近)
+            const ExtractedRun& pfr = *lbs[rows[para[0]].segs[0]].first;
+            const double fsPt = (double)pfr.fontSizePt >= 4.0
+                ? (double)pfr.fontSizePt
+                : (rb[para[0]].y2 - rb[para[0]].y) * hPt;
+            b.fontSizePx = (float)(fsPt * dpi / 72.0);
+        }
+        memcpy(b.color, f0.color, 4);
+        b.italic = f0.italic;
+        b.bold = f0.bold;
+        b.weight = f0.weight;
+        b.outlineWidthPx = f0.outlineWidthPx;
+        memcpy(b.outlineColor, f0.outlineColor, 4);
+        {
+            const double pitchPx =
+                pitchSum / (double)(para.size() - 1) * (hPt * dpi / 72.0);
+            double lh = b.fontSizePx > 1e-3f ? pitchPx / (double)b.fontSizePx : 1.25;
+            if (lh < 0.5) lh = 0.5;
+            if (lh > 10.0) lh = 10.0;
+            b.lineHeightMul = (float)lh;
+        }
+        b.originX = f0.originX;
+        b.baselineY = f0.baselineY;
+        for (size_t ri : para)
+            for (size_t si : rows[ri].segs)
+                for (const auto& src : lbs[si].box.srcRuns)
+                    b.srcRuns.push_back(src);
+        std::stable_sort(b.srcRuns.begin(), b.srcRuns.end(),
+                         [](const TextRunSrc& a, const TextRunSrc& s) {
+                             return a.objIndex < s.objIndex;
+                         });
+        b.originHash = textBoxQuantHash(b);   // 提取基线(未编辑判定)
+        out.push_back(std::move(b));
+    }
+
+
+    // 输出框序: 首成员 objIndex 升序(srcRuns[0] = 段最小 objIndex)
+    std::stable_sort(out.begin(), out.end(), [](const TextBox& a, const TextBox& b) {
+        if (a.srcRuns.empty() || b.srcRuns.empty()) return false;
+        return a.srcRuns[0].objIndex < b.srcRuns[0].objIndex;
+    });
+    return out;
 }
 
 // ---------------------------------------------------------------- 背景剥离

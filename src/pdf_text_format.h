@@ -40,6 +40,13 @@ struct TextBox {
     float outlineWidthPx = 0.f;         // 加边宽度(像素, 0=无)
     uint8_t outlineColor[4] = {0, 0, 0, 255};
 
+    // (#2995/宿主#2983-R5) 排版参数(与宿主 TextItem 同构): LH=实测行高/字号
+    // (段落框写精确值, 单行框默认 1.25); TP/WM/AL 提取恒默认(宿主往返兼容)。
+    // 全部参与 textBoxQuantHash(与宿主 textItemQuantHash 同步 — 未编辑判定契约)。
+    float letterSpacingPx = 0.f;
+    float lineHeightMul = 1.25f;
+    int wrapMode = 0, textAlign = 0;
+
     // 3D 化预留(未来文字立体渲染): 行主序 4x4 + 材质槽
     float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     int materialSlot = -1;

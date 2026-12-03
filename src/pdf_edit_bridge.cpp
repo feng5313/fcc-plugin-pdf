@@ -17,6 +17,7 @@
 #include "pdf_edit_bridge.h"
 #include "pdf_vector_extract.h"
 #include "pdf_vec_internal.h"
+#include "pdf_text_extract.h"   // (#2995) kExtractRev 提取代际
 #include "pdf_writeback.h"
 #include "pdf_pdfium_engine.h"
 #include "pdf_paths.h"
@@ -158,6 +159,36 @@ static std::filesystem::file_time_type mtimeOf(const std::filesystem::path& p) {
     return ec ? std::filesystem::file_time_type{} : t;
 }
 
+// (#2995) metadata JSON 串的 pdf_extract_rev == 当前代际?(无键/旧值/解析失败
+// → false, 缓存判定偏向重提取覆盖)
+static bool metaRevCurrent(const std::string& meta) {
+    size_t p = meta.find("\"pdf_extract_rev\"");
+    if (p == std::string::npos) return false;
+    size_t colon = meta.find(':', p);
+    if (colon == std::string::npos) return false;
+    return atoi(meta.c_str() + colon + 1) == pdftxt::kExtractRev;
+}
+
+// (#2995) .fcc 内 metadata.json 提取代际校验(STORED ZIP 条目读: pdffcc::readZipStore)
+static bool fccRevCurrent(const std::filesystem::path& fcc) {
+    std::string bytes;
+    {
+#ifdef _WIN32
+        FILE* f = _wfopen(fcc.wstring().c_str(), L"rb");
+#else
+        FILE* f = fopen(fcc.string().c_str(), "rb");
+#endif
+        if (!f) return false;
+        char buf[8192];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+        fclose(f);
+    }
+    std::string meta;
+    if (!pdffcc::readZipStore(bytes, "metadata.json", meta)) return false;
+    return metaRevCurrent(meta);
+}
+
 // 已知后缀形态: bg* | pg<数字> | th<数字>[:<数字>] | bs<数字>[:<csv>] | p<数字> | <数字>
 static bool isSuffixToken(const std::string& t) {
     if (t.empty()) return false;
@@ -297,12 +328,17 @@ static const char* servePageFragment(const std::string& realPath, int page) {
     const std::string fragU8 = pdfpaths::pdfFsPathToUtf8(frag);
 
     const std::string r = singleflightRun(fragU8, [&]() -> std::string {
-        // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中)
+        // 幂等缓存(同 #bg 口径: 产物代际 ≥ 源文件代际即命中; #2995 另须 .fcc 内
+        // 提取代际 pdf_extract_rev == 当前值 — 旧算法产物重提取覆盖, 防陈旧框)
         if (std::filesystem::exists(frag) && mtimeOf(frag) >= mtimeOf(src)) {
-            pdfengine::statAddDiskCache(true);
-            pdfengine::statLog("pg-cache-hit");
-            fprintf(stderr, "[pdf-bridge] #pg%d 命中缓存: %s\n", page, fragU8.c_str());
-            return fragU8;
+            if (fccRevCurrent(frag)) {
+                pdfengine::statAddDiskCache(true);
+                pdfengine::statLog("pg-cache-hit");
+                fprintf(stderr, "[pdf-bridge] #pg%d 命中缓存: %s\n", page, fragU8.c_str());
+                return fragU8;
+            }
+            fprintf(stderr, "[pdf-bridge] #pg%d 缓存提取代际旧(rev!=%d), 重提取: %s\n",
+                    page, pdftxt::kExtractRev, fragU8.c_str());
         }
         pdfengine::statAddDiskCache(false);
         // 画布基准 = 主工程画布(宿主逐层铺到同一画布, 尺寸不一致会错位);
@@ -334,6 +370,7 @@ static const char* servePageFragment(const std::string& realPath, int page) {
         fragProj.metadataJson = "{\"fcc_edit_source\":\"" + jsonPath(realPath) +
             "\",\"pdf_page\":" + ps +
             ",\"pdf_dpi\":" + std::to_string((int)(kEditDpi + 0.5)) +
+            ",\"pdf_extract_rev\":" + std::to_string(pdftxt::kExtractRev) +
             ",\"pdf_fragment\":1" +
             ",\"pdf_page_sigs\":\"" + ps + ":" + pdffcc::sigToHex(base.pageSig) + "\"" +
             ",\"pdf_obj_sigs\":\"" + ps + ":" + base.objSigs + "\"" +
@@ -566,6 +603,8 @@ const char* makeEditProject(const char* sourcePath) {
     const std::string r = singleflightRun(projU8, [&]() -> std::string {
     // 兼容(#2960): 既有工程已含多页图层(旧全量工程 / #pgN 增量合并过) →
     // 不重提取(懒初始化会把其他页图层冲掉), 直返既有路径。
+    // (#2995) 仅当 .fcc 内提取代际 pdf_extract_rev == 当前值才命中; 旧代际 →
+    // 重提取覆盖(其余页由 #pgN 增量重新并入)。
     {
         pdffcc::FccProjectIn in;
         if (pdffcc::loadFccProjectCurves(projU8, in) &&
@@ -573,7 +612,7 @@ const char* makeEditProject(const char* sourcePath) {
             std::set<int> pages;
             for (const auto& l : in.layers)
                 if (l.page >= 0) pages.insert(l.page);
-            if (pages.size() > 1) {
+            if (pages.size() > 1 && metaRevCurrent(in.metadataJson)) {
                 fprintf(stderr, "[pdf-bridge] 既有全量/多页工程, 跳过重提取: %s pages=%d\n",
                         projU8.c_str(), (int)pages.size());
                 return projU8;

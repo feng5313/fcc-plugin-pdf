@@ -1,5 +1,6 @@
 // pdf_text_format.cpp — (#2947) 文本图层序列化 + 量化签名实现
 #include "pdf_text_format.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -67,6 +68,10 @@ uint64_t textBoxQuantHash(const TextBox& b) {
     h = fnvStr(h, b.fontFamily);
     h = fnvI(h, q1e4(b.fontSizePx));
     h = fnvI(h, b.italic); h = fnvI(h, b.bold); h = fnvI(h, b.weight);
+    // (#2995/宿主#2983-R5) 排版参数参与签名(与宿主 textItemQuantHash 同步:
+    // 字段/顺序/量化一致 — 未编辑判定 originHash==hash 两侧同构)
+    h = fnvI(h, q1e4(b.letterSpacingPx)); h = fnvI(h, q1e4(b.lineHeightMul));
+    h = fnvI(h, b.wrapMode); h = fnvI(h, b.textAlign);
     h = fnv(h, b.color, 4);
     h = fnvI(h, q1e4(b.shadowAngleDeg)); h = fnvI(h, q1e4(b.shadowDistPx));
     h = fnv(h, b.shadowColor, 4);
@@ -111,6 +116,9 @@ std::string encodeTextBoxesAttr(const std::vector<TextBox>& boxes) {
         s += ";S:" + f4(b.fontSizePx);
         s += ";IT:" + std::to_string(b.italic) + ";BL:" + std::to_string(b.bold);
         s += ";WT:" + std::to_string(b.weight);
+        // (#2995) LH=行距倍数(段落框=实测行高/字号精确值; 单行框=默认 1.25)。
+        // TP/WM/AL 提取恒默认不写(宿主解析默认一致, 往返 hash 稳定)
+        s += ";LH:" + f4(b.lineHeightMul);
         s += ";C:" + rgba(b.color);
         s += ";SH:" + f4(b.shadowAngleDeg) + "," + f4(b.shadowDistPx) + "," + rgba(b.shadowColor);
         s += ";OL:" + f4(b.outlineWidthPx) + "," + rgba(b.outlineColor);
@@ -195,6 +203,15 @@ bool parseTextBoxesAttr(const std::string& attr, std::vector<TextBox>& out) {
             if (fieldVal(item, "IT", v)) b.italic = atoi(v.c_str());
             if (fieldVal(item, "BL", v)) b.bold = atoi(v.c_str());
             if (fieldVal(item, "WT", v)) b.weight = atoi(v.c_str());
+            // (#2995/宿主#2983-R5) 排版参数(钳制镜像宿主 parseTextItemsAttr;
+            // 缺键=默认, 宿主保存后往返 hash 稳定)
+            if (fieldVal(item, "TP", v)) b.letterSpacingPx = parseFloatSafe(v);
+            if (fieldVal(item, "LH", v)) {
+                float m = parseFloatSafe(v, 1.25f);
+                b.lineHeightMul = (m >= 0.5f && m <= 10.f) ? m : 1.25f;
+            }
+            if (fieldVal(item, "WM", v)) b.wrapMode = std::max(0, atoi(v.c_str())) ? 1 : 0;
+            if (fieldVal(item, "AL", v)) b.textAlign = std::max(0, std::min(2, atoi(v.c_str())));
             if (fieldVal(item, "C", v)) parseRgba(v, b.color);
             if (fieldVal(item, "SH", v)) {   // angle,dist,r,g,b,a
                 size_t c1 = v.find(',');

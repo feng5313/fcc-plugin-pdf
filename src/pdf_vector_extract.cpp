@@ -837,7 +837,7 @@ void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx,
             l.objSegs = std::move(segs);   // (#2968) 写回逐对象分段配对依据
             proj.layers.push_back(std::move(l));
         } else {           // TEXT 段 → 一个合并文本层(各对象 run 汇总)
-            std::vector<pdftxt::TextBox> tbs;
+            std::vector<pdftxt::ExtractedRun> segRuns;
             pdffcc::FccLayer tl;
             tl.name = pfx + "文本" + rangeNo(seq[i].objIdx, seq[j - 1].objIdx);
             tl.type = "text";
@@ -847,9 +847,13 @@ void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx,
             for (size_t k = i; k < j; k++) {
                 const int objIdx = seq[k].objIdx;
                 while (ri < pe.textRuns.size() && pe.textRuns[ri].objIndex == objIdx)
-                    tbs.push_back(pdftxt::runToTextBox(pe.textRuns[ri++], pe.wPt, pe.hPt, opt.dpi));
+                    segRuns.push_back(pe.textRuns[ri++]);
                 tl.objIdx.push_back(objIdx);
             }
+            // (#2995) 行级聚合批量产框(修逐字排版 PDF"每字一框"; 单成员段 = 原
+            // 逐 run 行为, 多字符整对象不回退)
+            std::vector<pdftxt::TextBox> tbs =
+                pdftxt::runsToTextBoxes(segRuns, pe.wPt, pe.hPt, opt.dpi);
             if (!tbs.empty()) {   // 空段(无 run)不产层(防御, 理论不发生)
                 tl.textboxes = pdftxt::encodeTextBoxesAttr(tbs);
                 proj.layers.push_back(std::move(tl));
@@ -963,6 +967,7 @@ std::string buildMetadata(const std::string& pdfPath, int page, double dpi,
     return "{\"fcc_edit_source\":\"" + p +
         "\",\"pdf_page\":" + std::to_string(page) +
         ",\"pdf_dpi\":" + mbuf +
+        ",\"pdf_extract_rev\":" + std::to_string(pdftxt::kExtractRev) +
         ",\"pdf_canvas_pt_w\":" + std::to_string((int)(wPt + 0.5)) +
         ",\"pdf_canvas_pt_h\":" + std::to_string((int)(hPt + 0.5)) +
         extraJson + "}";

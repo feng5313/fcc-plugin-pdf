@@ -59,6 +59,21 @@ bool extractAllPagesTexts(const std::string& pdfPath, std::vector<PageText>& out
 // run → 画布归一化 TextBox(画布像素 = wPt*dpi/72; y 向下)
 TextBox runToTextBox(const ExtractedRun& r, double wPt, double hPt, double dpi);
 
+// (#2995) 提取产物代际: 提取算法变更时递增(防磁盘缓存陈旧)。提取产物
+// metadata.json 写入 "pdf_extract_rev"; 缓存命中须等于本常量, 否则重提取覆盖。
+constexpr int kExtractRev = 2;
+
+// (#2995) 行级+段落级聚合: 段内 runs → TextBox 列表(修"每字一框": 逐字排版
+// PDF 每字符一个文本对象 → 基线行分组 + 行内 l 升序 + 样式一致 + 间隙/标点规则
+// 切段, 段=一行; 风主#15216 再作行间段落聚合: 连续行按垂直间隙/左缘差/行高
+// 变化/样式规则链式并成多行段落框(text 含 \n, LH=实测行高/字号精确值, OG 锚=
+// 首行首字符 origin, srcRuns=全部行成员 objIndex 升序, 几何=全段 union)。
+// 旋转(|angleRad|>1e-6)或缺 origin 的 run 不参与聚合, 独立成框(runToTextBox
+// 同款); 单成员段/单行框输出等价 runToTextBox; 输出框序按首成员 objIndex 升序
+// (srcRuns 按成员 objIndex 升序 — 写回逐对象配对锚)。
+std::vector<TextBox> runsToTextBoxes(const std::vector<ExtractedRun>& runs,
+                                     double wPt, double hPt, double dpi);
+
 // UTF-32 cps → UTF-8
 std::string cpsToUtf8(const std::vector<uint32_t>& cps);
 
