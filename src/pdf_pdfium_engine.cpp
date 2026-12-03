@@ -4,6 +4,7 @@
 // worker 持 doc 期间不取任何 engine 锁(渲染在 PDFium 内部长时间执行)。
 #include "pdf_pdfium_engine.h"
 #include "pdf_paths.h"
+#include "fpdf_edit.h"   // FPDF_CreateNewDocument(#15332 Create 任务)
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -44,6 +45,7 @@ constexpr int    kWorkerDocMaxEntries = 2;        // 每 worker 私有 doc 池�
 struct AtomicStats {
     std::atomic<uint64_t> fileReads{0}, fileReadBytes{0};
     std::atomic<uint64_t> docParses{0}, docReuse{0}, docDrops{0};
+    std::atomic<uint64_t> docCreates{0};   // (#15332) FPDF_CreateNewDocument 次数
     std::atomic<uint64_t> docAcquireFails{0};   // doc 不可得(读盘/解析失败)
     std::atomic<uint64_t> readFails{0};         // 磁盘读失败(fopen/ferror/size不符)
     std::atomic<uint64_t> parseFails{0};        // FPDF_LoadMemDocument 返回 null
@@ -258,6 +260,19 @@ void workerMain(Worker& w) {
             g_queue.pop_front();
         }
         g_stats.tasksExecuted.fetch_add(1, std::memory_order_relaxed);
+        // (#15332) Create 任务: 新建空文档(不读文件不入池), 执行后即弃
+        if (t.use == DocUse::Create) {
+            FPDF_DOCUMENT doc = FPDF_CreateNewDocument();
+            if (!doc) {
+                g_stats.docAcquireFails.fetch_add(1, std::memory_order_relaxed);
+                if (t.fail) t.fail();
+                continue;
+            }
+            g_stats.docCreates.fetch_add(1, std::memory_order_relaxed);
+            t.run(doc);
+            FPDF_CloseDocument(doc);
+            continue;
+        }
         FPDF_DOCUMENT doc = acquireDoc(w, t.path, t.use);
         if (!doc) {
             g_stats.docAcquireFails.fetch_add(1, std::memory_order_relaxed);
@@ -340,6 +355,24 @@ bool submit(const std::string& path, DocUse use,
     s_queueCV.notify_one();
     return true;
 }
+
+// (#15332) 新建文档任务: path 空 + use=Create(worker 侧 CreateNewDocument)
+bool submitNew(std::function<void(FPDF_DOCUMENT)> run, std::function<void()> fail) {
+    if (!g_inited) return false;
+    {
+        std::lock_guard<std::mutex> lk(s_queueMutex);
+        if (g_stopped) return false;
+        Task t;
+        t.path.clear();
+        t.use = DocUse::Create;
+        t.run = std::move(run);
+        t.fail = std::move(fail);
+        g_queue.push_back(std::move(t));
+        g_stats.tasksSubmitted.fetch_add(1, std::memory_order_relaxed);
+    }
+    s_queueCV.notify_one();
+    return true;
+}
 } // namespace detail
 
 StatCounters statSnapshot() {
@@ -349,6 +382,7 @@ StatCounters statSnapshot() {
     c.docParses = g_stats.docParses.load(std::memory_order_relaxed);
     c.docReuse = g_stats.docReuse.load(std::memory_order_relaxed);
     c.docDrops = g_stats.docDrops.load(std::memory_order_relaxed);
+    c.docCreates = g_stats.docCreates.load(std::memory_order_relaxed);
     c.docAcquireFails = g_stats.docAcquireFails.load(std::memory_order_relaxed);
     c.pageLoads = g_stats.pageLoads.load(std::memory_order_relaxed);
     c.pageRenders = g_stats.pageRenders.load(std::memory_order_relaxed);
@@ -382,11 +416,13 @@ void statLog(const char* tag) {
     StatCounters c = statSnapshot();
     fprintf(stderr,
             "[pdf-stat] %s: fileReads=%llu docParses=%llu docReuse=%llu docDrops=%llu "
-            "docAcquireFails=%llu pageLoads=%llu pageRenders=%llu png=%llu(%lluB) "
-            "diskHit=%llu diskMiss=%llu stratum=%llu bg=%llu th=%llu tasks=%llu/%llu\n",
+            "docCreates=%llu docAcquireFails=%llu pageLoads=%llu pageRenders=%llu "
+            "png=%llu(%lluB) diskHit=%llu diskMiss=%llu stratum=%llu bg=%llu "
+            "th=%llu tasks=%llu/%llu\n",
             tag,
             (unsigned long long)c.fileReads, (unsigned long long)c.docParses,
             (unsigned long long)c.docReuse, (unsigned long long)c.docDrops,
+            (unsigned long long)c.docCreates,
             (unsigned long long)c.docAcquireFails,
             (unsigned long long)c.pageLoads, (unsigned long long)c.pageRenders,
             (unsigned long long)c.pngEncodes, (unsigned long long)c.pngBytes,
@@ -401,14 +437,16 @@ int renderStatsJson(char* buf, int cap) {
     char tmp[640];
     int need = snprintf(tmp, sizeof tmp,
         "{\"fileReads\":%llu,\"fileReadBytes\":%llu,\"docParses\":%llu,"
-        "\"docReuse\":%llu,\"docDrops\":%llu,\"docAcquireFails\":%llu,"
+        "\"docReuse\":%llu,\"docDrops\":%llu,\"docCreates\":%llu,"
+        "\"docAcquireFails\":%llu,"
         "\"pageLoads\":%llu,\"pageRenders\":%llu,"
         "\"pngEncodes\":%llu,\"pngBytes\":%llu,\"diskCacheHits\":%llu,"
         "\"diskCacheMisses\":%llu,\"stratumRenders\":%llu,\"bgRenders\":%llu,"
         "\"thumbRenders\":%llu,\"tasksSubmitted\":%llu,\"tasksExecuted\":%llu}",
         (unsigned long long)c.fileReads, (unsigned long long)c.fileReadBytes,
         (unsigned long long)c.docParses, (unsigned long long)c.docReuse,
-        (unsigned long long)c.docDrops, (unsigned long long)c.docAcquireFails,
+        (unsigned long long)c.docDrops, (unsigned long long)c.docCreates,
+        (unsigned long long)c.docAcquireFails,
         (unsigned long long)c.pageLoads,
         (unsigned long long)c.pageRenders, (unsigned long long)c.pngEncodes,
         (unsigned long long)c.pngBytes, (unsigned long long)c.diskCacheHits,

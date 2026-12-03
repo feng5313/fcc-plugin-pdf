@@ -37,6 +37,11 @@ using pdffcc::FccCurve;
 using pdffcc::FccProjectIn;
 using pdffcc::FccLayerIn;
 
+// (#15332) 原生工程(metadata 无 fcc_edit_source)另存为.pdf 的导出 dpi 回退:
+// 150 = 编辑画布↔看图口径(kEditDpi 同源) → 导出后再进 fcc 像素可比;
+// 派生工程的 96 回退语义不变(仅新建导出路径使用本值)
+static constexpr double kNativeExportDpi = 150.0;
+
 // ------------------------------------------------ metadata JSON 字段提取(最小实现)
 static bool jsonGetString(const std::string& json, const char* key, std::string& out) {
     std::string pat = std::string("\"") + key + "\"";
@@ -410,7 +415,7 @@ static std::string buildObjSigsStr(const std::map<int, std::set<uint64_t>>& sigs
 
 // metadata JSON 字符串键手术替换/插入(值 = hex/分号列表, 无 JSON 转义字符)
 static std::string setMetaStrKey(const std::string& json, const std::string& key,
-                                 const std::string& value) {
+                                  const std::string& value) {
     std::string pat = "\"" + key + "\":\"";
     size_t p = json.find(pat);
     if (p != std::string::npos) {
@@ -503,7 +508,15 @@ static bool updateBaselines(const std::string& fccPath, const std::string& metaJ
         found = true;
         break;
     }
-    if (!found) return false;
+    if (!found) {
+        // (#15332) 原生工程可无 metadata.json 条目(宿主普通工程) → 新建 STORED
+        // 条目(尾部, 同主工程条目序惯例); 无条目注入失败 → 二次导出无法幂等
+        pdffcc::ZipEntry me;
+        me.name = "metadata.json";
+        me.data = meta;
+        me.crc = pdffcc::crc32Calc(meta.data(), meta.size());
+        entries.push_back(std::move(me));
+    }
     std::string zip = pdffcc::buildZipStore(entries);
     std::string tmp = fccPath + ".meta.tmp";
     {
@@ -560,13 +573,26 @@ bool writebackFccToPdf(const std::string& fccPath,
         FccProjectIn proj;
         if (!pdffcc::loadFccProjectCurves(fccPath, proj)) break;
         // 2. 源 PDF/dpi/entryPage + 逐页 pt 基准(metadata pdf_pages)
+        // (#15332) 原生工程(metadata 无 fcc_edit_source, 条目可整缺) → 新建
+        // 文档路径: 目标=overridePdf, FPDF_CreateNewDocument 整份重建覆盖
+        // (忽略目标已有内容); 派生工程现行为逐字不变。
         std::string pdfPath = overridePdf;
-        if (pdfPath.empty())
-            jsonGetString(proj.metadataJson, "fcc_edit_source", pdfPath);
-        if (pdfPath.empty()) break;
+        std::string metaSource;
+        jsonGetString(proj.metadataJson, "fcc_edit_source", metaSource);
+        const bool newDoc = metaSource.empty();
+        if (pdfPath.empty() && !newDoc) pdfPath = metaSource;
+        if (pdfPath.empty()) break;   // 派生无源且无目标/原生无目标 → 失败
         int entryPage = (int)jsonGetNumber(proj.metadataJson, "pdf_page", 0);
-        double dpi = jsonGetNumber(proj.metadataJson, "pdf_dpi", 96.0);
-        if (dpi <= 1.0) dpi = 96.0;
+        // (#15332) dpi: 原生工程无 pdf_dpi 键 → kNativeExportDpi(150, 编辑画布
+        // ↔看图口径, 导出后再进 fcc 像素可比); 派生默认回退 96 语义不变
+        double dpi;
+        if (newDoc) {
+            dpi = jsonGetNumber(proj.metadataJson, "pdf_dpi", kNativeExportDpi);
+            if (dpi <= 1.0) dpi = kNativeExportDpi;
+        } else {
+            dpi = jsonGetNumber(proj.metadataJson, "pdf_dpi", 96.0);
+            if (dpi <= 1.0) dpi = 96.0;
+        }
         double metaWPt = jsonGetNumber(proj.metadataJson, "pdf_canvas_pt_w", 0);
         double metaHPt = jsonGetNumber(proj.metadataJson, "pdf_canvas_pt_h", 0);
         std::vector<PageDim> pageDims;
@@ -606,14 +632,22 @@ bool writebackFccToPdf(const std::string& fccPath,
             if (pg < 0) pg = 0;
             groups[pg].push_back(&l);
         }
+        // (#15332) 原生像素层: 非曲线/文本且有像素条目的层(normal/mask 等,
+        // 宿主 webp/png 像素) → 新建文档路径按图像对象写出; 派生路径不含此
+        // 判定(行为逐字不变)。原生空工程(无任何图层)也建 1 页空画布页。
+        auto nativePixLayer = [&](const FccLayerIn& l) -> bool {
+            return newDoc && !l.src.empty() && l.type != "curve" && l.type != "text";
+        };
+        if (newDoc && groups.empty()) groups[0].clear();   // 空组占位 → 建空页
         // (#14960) 「插入的新页」锚点链(宿主随工程 metadata 持久化): id → 锚点页id(-1=末尾)
         std::map<int, int> anchors;
         jsonGetInsertAnchors(proj.metadataJson, anchors);
         // 4. 读 PDF + 逐页写回(单次 SaveAsCopy) — (#2971) engine Destructive:
         //    删对象/改页/插页/写内容流修改 doc → 用后即弃; 档字节经 engine 池常驻。
-        //    runWithDoc 失败(文件不可读/解析失败)=旧 break 语义
-        const bool docOk = pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Destructive,
-            [&](FPDF_DOCUMENT doc) -> bool {
+        //    runWithDoc 失败(文件不可读/解析失败)=旧 break 语义。
+        // (#15332) 原生工程: runWithNewDoc 新建空文档(FPDF_CreateNewDocument,
+        //    不读文件不入池用后即弃; worker 单线程串行, PDFium 禁并发不破 #2971)。
+        auto docBody = [&](FPDF_DOCUMENT doc) -> bool {
         do {
             int pageCount = FPDF_GetPageCount(doc);
             if (originalCount <= 0 || originalCount > pageCount) originalCount = pageCount;
@@ -648,7 +682,8 @@ bool writebackFccToPdf(const std::string& fccPath,
             for (size_t li = 0; li < layout.size(); li++) {
                 int id = layout[li];
                 auto git = groups.find(id);
-                if (git == groups.end() || git->second.empty())
+                // (#15332) 原生空组(空工程占位)仍建空画布页; 派生空组=不动
+                if (git == groups.end() || (git->second.empty() && !newDoc))
                     continue;   // 该页无图层 → 不动
                 bool isNew = id >= pageCount;
                 // (#2944) 页签名与基线一致 = 未编辑页 → 整页跳过(不载入/不重建, 字节不动)
@@ -714,7 +749,7 @@ bool writebackFccToPdf(const std::string& fccPath,
                     // 完全不参与删除/重建(保真底线: 绝不动用户图像对象)
                     bool pageHasImgLayers = false;
                     for (const auto* l : git->second)
-                        if (l->image) { pageHasImgLayers = true; break; }
+                        if (l->image || nativePixLayer(*l)) { pageHasImgLayers = true; break; }
                     const double pxPerPt = dpi / 72.0;
                     int cwPix = 0, chPix = 0;
                     {
@@ -873,19 +908,23 @@ bool writebackFccToPdf(const std::string& fccPath,
                     };
                     if (pageHasImgLayers) {
                         auto bit = baseImgs.find(id);
-                        if (bit == baseImgs.end())
+                        // (#15332) 原生工程无 pdf_img_sigs 基线是常态(无提取
+                        // 基线, 全量重建), 不告警
+                        if (bit == baseImgs.end() && !newDoc)
                             fprintf(stderr, "[pdf-writeback] p%d 有图像层但无 pdf_img_sigs 基线(旧工程?) → 页图像对象不动\n", id + 1);
                         const std::vector<uint64_t>* baseImgList =
                             bit == baseImgs.end() ? nullptr : &bit->second;
                         for (const auto* l : git->second) {
-                            if (!l->image) continue;
+                            if (!l->image && !nativePixLayer(*l)) continue;
                             uint64_t want = l->imgHash.empty() ? 0 : strtoull(l->imgHash.c_str(), nullptr, 16);
                             int match = -1;
                             for (size_t k = 0; k < imgObjs.size(); k++) {
                                 if (imgObjs[k].state != 0) continue;
                                 if (imgObjs[k].hash == want) { match = (int)k; break; }
                             }
-                            bool edited = l->imgEdited || imgPlacementChanged(*l);
+                            // (#15332) 原生新建文档: 无可配对对象, 全量重建
+                            bool edited = newDoc || l->imgEdited ||
+                                          imgPlacementChanged(*l);
                             if (match >= 0 && !edited) {
                                 imgObjs[match].state = l->visible ? 1 : 2;   // 保留/隐藏→删
                                 if (l->visible) newImgList.push_back(imgObjs[match].hash);
@@ -1009,7 +1048,7 @@ bool writebackFccToPdf(const std::string& fccPath,
                                     }
                                     if (!rebuildOk) break;
                                 }
-                            } else if (l->image) {
+                            } else if (l->image || nativePixLayer(*l)) {
                                 auto ji = jobIdx.find(l);
                                 if (ji == jobIdx.end()) continue;      // 未编辑: 原对象保留
                                 const ImgJob& job = imgJobs[ji->second];
@@ -1149,14 +1188,24 @@ bool writebackFccToPdf(const std::string& fccPath,
             }
             // (#2944) 基线更新(.fcc metadata 条目重打包 + sidecar 同步)
             // → 幂等: 下次未编辑保存 = 0 页重写, 文件字节不动
-            if (!updateBaselines(fccPath, proj.metadataJson, newSigs, newObjs, newImgs, newTexts))
-                fprintf(stderr, "[pdf-writeback] 基线更新失败(幂等降级): %s\n", fccPath.c_str());
+            // (#15332/#3013 父定案) 原生工程=导出快照语义: 不注入 fcc_edit_source
+            // /基线(工程不绑定目标, 每次另存按工程整份重建覆盖), .fcc 保持宿主原样
+            if (!newDoc) {
+                if (!updateBaselines(fccPath, proj.metadataJson, newSigs, newObjs,
+                                     newImgs, newTexts))
+                    fprintf(stderr, "[pdf-writeback] 基线更新失败(幂等降级): %s\n",
+                            fccPath.c_str());
+            }
             resultPdf = pdfPath;
             ok = true;
         } while (false);
         return true;   // doc 已执行(成败由捕获的 ok/resultPdf 表达)
-            });   // runWithDoc lambda end
-        if (!docOk) break;   // 源 PDF 读取/解析失败
+        };   // docBody end
+        // (#15332) 原生=新建文档; 派生=加载源(override 优先)
+        const bool docOk = newDoc
+            ? pdfengine::runWithNewDoc(docBody)
+            : pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Destructive, docBody);
+        if (!docOk) break;   // 源 PDF 读取/解析失败(派生路径)
     } while (false);
     if (outStats) *outStats = stats;
     if (outPdfPath) *outPdfPath = resultPdf;

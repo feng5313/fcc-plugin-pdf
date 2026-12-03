@@ -42,7 +42,9 @@ int  workerCount();
 //                 完成后 doc 留在 worker 池, 同 worker 后续同 key 任务复用
 //   Destructive — 任务修改 doc(FPDFPage_RemoveObject/GenerateContent:
 //                 stratum keep 删补集/#bgrm 删对象/写回改页): 完成后 doc 即弃
-enum class DocUse { Clean, Destructive };
+//   Create      — (#15332) 任务用 FPDF_CreateNewDocument() 新建空文档(不读文件
+//                 不入池), 用完 FPDF_CloseDocument — 原生工程另存为.pdf 整份重建
+enum class DocUse { Clean, Destructive, Create };
 
 // 同步在 worker 线程上以 path 的 FPDF_DOCUMENT 执行 fn, 返回 fn 结果。
 // 文件不可读/文档解析失败 → 返回 T{}(值初始化, fn 不执行)。
@@ -51,6 +53,12 @@ template <class F>
 auto runWithDoc(const std::string& path, DocUse use, F&& fn)
     -> decltype(fn((FPDF_DOCUMENT)nullptr));
 
+// (#15332) 同步在 worker 线程上以 FPDF_CreateNewDocument() 新建空文档执行 fn,
+// 返回 fn 结果; 用完 FPDF_CloseDocument(不读文件不入池)。
+// 引擎已停机 → 返回 T{}(fn 不执行)。fn 内禁止再调 pdfengine API(嵌套死锁)。
+template <class F>
+auto runWithNewDoc(F&& fn) -> decltype(fn((FPDF_DOCUMENT)nullptr));
+
 // ---------------- 渲染统计(免重复渲染审计 #15120) ----------------
 struct StatCounters {
     uint64_t fileReads;        // 全档磁盘读次数(字节池 miss)
@@ -58,6 +66,7 @@ struct StatCounters {
     uint64_t docParses;        // FPDF_LoadMemDocument 次数(全文档解析)
     uint64_t docReuse;         // worker doc 池命中次数(免重复解析)
     uint64_t docDrops;         // Destructive 用后即弃次数
+    uint64_t docCreates;       // (#15332) FPDF_CreateNewDocument 新建次数
     uint64_t docAcquireFails;  // doc 不可得(磁盘读/解析失败)
     uint64_t pageLoads;        // FPDF_LoadPage 次数
     uint64_t pageRenders;      // FPDF_RenderPageBitmap 次数(真光栅化)
@@ -91,6 +100,8 @@ namespace detail {
 // run=doc 可得时执行; fail=doc 不可得时执行(恰一调用)
 bool submit(const std::string& path, DocUse use,
             std::function<void(FPDF_DOCUMENT)> run, std::function<void()> fail);
+// (#15332) 新建文档任务(worker 侧 FPDF_CreateNewDocument, 不读文件不入池)
+bool submitNew(std::function<void(FPDF_DOCUMENT)> run, std::function<void()> fail);
 } // namespace detail
 
 } // namespace pdfengine
@@ -121,6 +132,25 @@ auto runWithDoc(const std::string& path, DocUse use, F&& fn)
     const bool ok = detail::submit(path, use, std::move(run), fail);
     if (!ok) fail();   // 引擎停机: 立即以失败值完成(fut.get() 不挂)
     return fut.get();    // 阻塞至 worker 完成(支持多线程并发调用)
+}
+
+// (#15332) 新建文档: 与 runWithDoc 同步语义, doc 来自 FPDF_CreateNewDocument
+template <class F>
+auto runWithNewDoc(F&& fn) -> decltype(fn((FPDF_DOCUMENT)nullptr)) {
+    using T = decltype(fn((FPDF_DOCUMENT)nullptr));
+    ensureEngine();
+    std::promise<T> pr;
+    auto fut = pr.get_future();
+    std::function<void(FPDF_DOCUMENT)> run = [&pr, &fn](FPDF_DOCUMENT doc) {
+        try { pr.set_value(fn(doc)); }
+        catch (...) { pr.set_exception(std::current_exception()); }
+    };
+    std::function<void()> fail = [&pr]() {
+        try { pr.set_value(T{}); } catch (...) {}
+    };
+    const bool ok = detail::submitNew(std::move(run), fail);
+    if (!ok) fail();
+    return fut.get();
 }
 
 } // namespace pdfengine

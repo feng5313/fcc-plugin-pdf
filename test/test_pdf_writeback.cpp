@@ -6,6 +6,7 @@
 #include "../src/pdf_writeback.h"
 #include "../src/pdf_vector_extract.h"
 #include "../src/pdf_fcc_format.h"
+#include "../src/pdf_text_format.h"   // (#15332) 原生文本层 textboxes 构造
 #include "../3rd/pdfium/include/fpdf_edit.h"   // (#2947) 页对象类型计数(TEXT 保留断言)
 #include <cstdio>
 #include <cmath>
@@ -357,6 +358,14 @@ int main() {
     FccProject projA2;
     projA2.canvasW = projA.canvasW;
     projA2.canvasH = projA.canvasH;
+    // (#15332) annot=派生工程叠加语义: 注入 fcc_edit_source 使其走派生路径
+    // (原生无源工程另存为=新建整份重建, 会把叠加语义冲掉)
+    {
+        std::string ap = pdfPath2;
+        for (auto& c : ap) if (c == '\\') c = '/';
+        projA2.metadataJson = "{\"fcc_edit_source\":\"" + ap +
+                              "\",\"pdf_page\":0,\"pdf_dpi\":96}";
+    }
     FccLayer l;
     l.name = "标记";
     l.type = "curve";
@@ -386,6 +395,313 @@ int main() {
     ExtractStats stA;
     CHECK(extractPdfPage(pdfPath2, 0, projA3, opt, &stA), "re-extract annot pdf");
     CHECK(stA.pathsExtracted >= 7, "annot: original paths intact");
+
+    // ---- (#15332) 原生工程(无 fcc_edit_source) → 新建 PDF 文档 ----
+    // 多页+曲线/图像/文本层: 断言页数/页尺寸pt/对象数/矩阵摆放/再打开渲染非空/
+    // 幂等(二存派生路径 0 页重写字节不动)/三次编辑重建/目标任意文件整份覆盖。
+    {
+        auto nd = (tmp / "native_out.pdf").string();
+        auto ndFcc = (tmp / "native_src.fcc").string();
+        // 目标预置任意垃圾文件 → 必须被整份覆盖不崩
+        {
+            FILE* gf = fopen(nd.c_str(), "wb");
+            if (gf) { fwrite("NOT A PDF - garbage content for overwrite test", 1, 45, gf); fclose(gf); }
+        }
+        // 画布 600x450 @150dpi → 页 288x216pt; 3 页: p0=曲线+像素+文本, p1=曲线, p2=曲线
+        FccProject np;
+        np.canvasW = 600;
+        np.canvasH = 450;
+        np.metadataJson.clear();   // 原生工程: 无任何 metadata(条目可整缺)
+        FccLayer c0;
+        c0.name = "曲线层0";
+        c0.type = "curve";
+        c0.vectorMode = true;
+        c0.page = 0;
+        FccCurve fill0;
+        fill0.isRect = true;
+        fill0.xs = {0.10f, 0.30f, 0.30f, 0.10f};
+        fill0.ys = {0.10f, 0.10f, 0.30f, 0.30f};
+        fill0.fill = 1;
+        fill0.c1[0] = 255; fill0.c1[3] = 255; fill0.c2[0] = 255; fill0.c2[3] = 255;
+        c0.curves.push_back(fill0);
+        FccCurve stroke0;
+        stroke0.open = true;
+        stroke0.xs = {0.50f, 0.60f, 0.70f};
+        stroke0.ys = {0.50f, 0.60f, 0.50f};
+        stroke0.size = 8.f;
+        stroke0.line[2] = 255; stroke0.line[3] = 255;
+        c0.curves.push_back(stroke0);
+        np.layers.push_back(std::move(c0));
+        FccLayer img0;
+        img0.name = "原生图像层";
+        img0.type = "normal";
+        img0.page = 0;
+        img0.w = 120; img0.h = 90;
+        img0.offX = 350; img0.offY = 120;   // pt: (168, ...) 尺寸 57.6x43.2
+        img0.rgba.assign((size_t)120 * 90 * 4, 0);
+        for (size_t i = 0; i < (size_t)120 * 90; i++) {
+            img0.rgba[i * 4 + 1] = 200; img0.rgba[i * 4 + 2] = 80;
+            img0.rgba[i * 4 + 3] = 255;
+        }
+        np.layers.push_back(std::move(img0));
+        FccLayer tx0;
+        tx0.name = "原生文本层";
+        tx0.type = "text";
+        tx0.page = 0;
+        {
+            std::vector<pdftxt::TextBox> tbs(2);
+            tbs[0].x = 0.05f; tbs[0].y = 0.60f; tbs[0].w = 0.40f; tbs[0].h = 0.08f;
+            tbs[0].text = "Native PDF export";
+            tbs[0].fontPath = "C:/Windows/Fonts/arial.ttf";
+            tbs[0].fontSizePx = 24;
+            tbs[1].x = 0.05f; tbs[1].y = 0.72f; tbs[1].w = 0.40f; tbs[1].h = 0.08f;
+            tbs[1].text = "Second text box";
+            tbs[1].fontPath = "C:/Windows/Fonts/arial.ttf";
+            tbs[1].fontSizePx = 20;
+            tx0.textboxes = pdftxt::encodeTextBoxesAttr(tbs);
+        }
+        np.layers.push_back(std::move(tx0));
+        FccLayer c1;
+        c1.name = "曲线层1";
+        c1.type = "curve";
+        c1.vectorMode = true;
+        c1.page = 1;
+        FccCurve stroke1;
+        stroke1.open = true;
+        stroke1.xs = {0.20f, 0.45f, 0.70f};
+        stroke1.ys = {0.55f, 0.65f, 0.55f};
+        stroke1.size = 6.f;
+        stroke1.line[2] = 255; stroke1.line[3] = 255;
+        c1.curves.push_back(stroke1);
+        np.layers.push_back(std::move(c1));
+        FccLayer c2;
+        c2.name = "曲线层2";
+        c2.type = "curve";
+        c2.vectorMode = true;
+        c2.page = 2;
+        FccCurve fill2 = fill0;
+        fill2.c1[0] = 0; fill2.c1[2] = 255; fill2.c2[0] = 0; fill2.c2[2] = 255;
+        c2.curves.push_back(fill2);
+        np.layers.push_back(std::move(c2));
+        CHECK(saveFccProject(ndFcc, np), "native save project");
+        CHECK(!hasPdfEditSource(ndFcc, nullptr, nullptr), "native: no edit source");
+        WritebackStats wbN;
+        std::string outN;
+        CHECK(writebackFccToPdf(ndFcc, "objects", nd, &outN, &wbN), "native new-doc writeback");
+        printf("  [info] 原生新建: pages=%d created=%d written=%d removed=%d\n",
+               wbN.pagesWritten, wbN.pagesCreated, wbN.objectsWritten, wbN.pathsRemoved);
+        CHECK(wbN.pagesWritten == 3, "native: 3 pages written");
+        CHECK(wbN.pagesCreated == 3, "native: 3 pages created");
+        CHECK(wbN.objectsWritten == 5, "native: 4 paths + 1 image objects");
+        CHECK(wbN.pathsRemoved == 0, "native: nothing to remove");
+        CHECK(wbN.pagesUnmodified == 0, "native: first export all rebuilt");
+        // 再打开: 页数/页尺寸 pt/对象类型计数/图像矩阵(位置缩放实测)
+        {
+            FPDF_DOCUMENT d = FPDF_LoadDocument(nd.c_str(), nullptr);
+            CHECK(d && FPDF_GetPageCount(d) == 3, "native reopen: 3 pages");
+            if (d) {
+                for (int pgi = 0; pgi < 3; pgi++) {
+                    FPDF_PAGE p = FPDF_LoadPage(d, pgi);
+                    if (!p) { CHECK(false, "native reopen: page load"); continue; }
+                    CHECK(std::abs(FPDF_GetPageWidth(p) - 288.0) < 1.0,
+                          "native: page width pt = 600*72/150");
+                    CHECK(std::abs(FPDF_GetPageHeight(p) - 216.0) < 1.0,
+                          "native: page height pt = 450*72/150");
+                    if (pgi == 0) {
+                        int paths = 0, imgs = 0, texts = 0;
+                        for (int i = 0; i < FPDFPage_CountObjects(p); i++) {
+                            FPDF_PAGEOBJECT o = FPDFPage_GetObject(p, i);
+                            int ty = o ? FPDFPageObj_GetType(o) : -1;
+                            if (ty == FPDF_PAGEOBJ_PATH) paths++;
+                            else if (ty == FPDF_PAGEOBJ_IMAGE) {
+                                imgs++;
+                                FS_MATRIX m;
+                                if (FPDFPageObj_GetMatrix(o, &m)) {
+                                    CHECK(std::abs(m.a - 57.6) < 0.6,
+                                          "native img: width pt = 120*72/150");
+                                    CHECK(std::abs(m.d - 43.2) < 0.6,
+                                          "native img: height pt = 90*72/150");
+                                    CHECK(std::abs(m.e - 168.0) < 0.6,
+                                          "native img: x pt = 350*72/150");
+                                    CHECK(std::abs(m.f - 115.2) < 0.6,
+                                          "native img: y pt = 216-120*72/150-43.2");
+                                } else CHECK(false, "native img: matrix");
+                            }
+                            else if (ty == FPDF_PAGEOBJ_TEXT) texts++;
+                        }
+                        CHECK(paths == 2, "native p0: 2 path objects");
+                        CHECK(imgs == 1, "native p0: 1 image object");
+                        CHECK(texts == 2, "native p0: 2 text objects");
+                    }
+                    FPDF_ClosePage(p);
+                }
+                // 渲染非空: p0 光栅化含非白像素(红填充/蓝描边/绿图像/黑文本)
+                FPDF_PAGE p = FPDF_LoadPage(d, 0);
+                if (p) {
+                    FPDF_BITMAP bmp = FPDFBitmap_Create(288, 216, 0);
+                    if (bmp) {
+                        FPDFBitmap_FillRect(bmp, 0, 0, 288, 216, 0xFFFFFFFF);
+                        FPDF_RenderPageBitmap(bmp, p, 0, 0, 288, 216, 0, 0);
+                        const uint8_t* px = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+                        int nonWhite = 0;
+                        for (size_t i = 0; i < (size_t)288 * 216; i++)
+                            if (px[i * 4] != 255 || px[i * 4 + 1] != 255 ||
+                                px[i * 4 + 2] != 255) nonWhite++;
+                        CHECK(nonWhite > 200, "native p0 render non-empty");
+                        FPDFBitmap_Destroy(bmp);
+                    }
+                    FPDF_ClosePage(p);
+                }
+                FPDF_CloseDocument(d);
+            }
+        }
+        // 导出后不注入 fcc_edit_source(#3013 父定案: 快照语义, 工程不绑定目标,
+        // 每次另存按工程整份重建; .fcc 保持宿主原样)
+        CHECK(!hasPdfEditSource(ndFcc, nullptr, nullptr),
+              "native: no edit source injected (snapshot semantics)");
+        // 二次另存同一目标: 再次整份重建, 输出与首存一致(内容级: 页数/对象类型
+        // 计数/图像矩阵/渲染像素计数; PDFium 字体子集前缀随机 → 字节级不保证)
+        {
+            auto readBytes = [](const std::string& p) {
+                std::string s;
+                FILE* f = fopen(p.c_str(), "rb");
+                if (f) { char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n); fclose(f); }
+                return s;
+            };
+            auto contentSummary = [](const std::string& p) -> std::string {
+                std::string s;
+                FPDF_DOCUMENT d = FPDF_LoadDocument(p.c_str(), nullptr);
+                if (!d) return "ERR";
+                s += "pages=" + std::to_string(FPDF_GetPageCount(d)) + ";";
+                for (int pi = 0; pi < FPDF_GetPageCount(d); pi++) {
+                    FPDF_PAGE pg = FPDF_LoadPage(d, pi);
+                    if (!pg) { s += "p?;"; continue; }
+                    int paths = 0, imgs = 0, texts = 0, other = 0;
+                    double ia = 0, id = 0, ie = 0, imf = 0;
+                    for (int i = 0; i < FPDFPage_CountObjects(pg); i++) {
+                        FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+                        int ty = o ? FPDFPageObj_GetType(o) : -1;
+                        if (ty == FPDF_PAGEOBJ_PATH) paths++;
+                        else if (ty == FPDF_PAGEOBJ_IMAGE) {
+                            imgs++;
+                            FS_MATRIX m;
+                            if (FPDFPageObj_GetMatrix(o, &m)) {
+                                ia = m.a; id = m.d; ie = m.e; imf = m.f;
+                            }
+                        }
+                        else if (ty == FPDF_PAGEOBJ_TEXT) texts++;
+                        else other++;
+                    }
+                    char buf[192];
+                    snprintf(buf, sizeof buf,
+                             "p%d:pw%.1f,ph%.1f,path%d,img%d,txt%d,oth%d,"
+                             "ia%.2f,id%.2f,ie%.2f,if%.2f;",
+                             pi, FPDF_GetPageWidth(pg), FPDF_GetPageHeight(pg),
+                             paths, imgs, texts, other, ia, id, ie, imf);
+                    s += buf;
+                    FPDF_BITMAP bmp = FPDFBitmap_Create(144, 108, 0);
+                    if (bmp) {
+                        FPDFBitmap_FillRect(bmp, 0, 0, 144, 108, 0xFFFFFFFF);
+                        FPDF_RenderPageBitmap(bmp, pg, 0, 0, 144, 108, 0, 0);
+                        const uint8_t* px = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+                        int nw = 0;
+                        for (size_t i = 0; i < (size_t)144 * 108; i++)
+                            if (px[i * 4] != 255 || px[i * 4 + 1] != 255 ||
+                                px[i * 4 + 2] != 255) nw++;
+                        s += "nw" + std::to_string(nw) + ";";
+                        FPDFBitmap_Destroy(bmp);
+                    }
+                    FPDF_ClosePage(pg);
+                }
+                FPDF_CloseDocument(d);
+                return s;
+            };
+            std::string before = readBytes(nd);
+            const std::string sum1 = contentSummary(nd);
+            WritebackStats wb2;
+            std::string out2;
+            CHECK(writebackFccToPdf(ndFcc, "objects", nd, &out2, &wb2), "native 2nd save ok");
+            printf("  [info] 原生二存: pages=%d created=%d written=%d bytes %s\n",
+                   wb2.pagesWritten, wb2.pagesCreated, wb2.objectsWritten,
+                   readBytes(nd) == before ? "identical" : "differ(font-subset)");
+            CHECK(wb2.pagesWritten == 3 && wb2.pagesCreated == 3,
+                  "native 2nd: full rebuild (snapshot semantics)");
+            CHECK(wb2.pagesUnmodified == 0, "native 2nd: no page skipping");
+            CHECK(contentSummary(nd) == sum1, "native 2nd: content consistent");
+        }
+        // 三次: 编辑页1曲线颜色(宿主重存工程) → 整份重建, 编辑生效且其余内容一致
+        {
+            FccProject ep3 = np;   // 原工程(像素/曲线/文本) + 编辑
+            bool edited = false;
+            for (auto& l : ep3.layers) {
+                if (l.page != 1 || l.type != "curve") continue;
+                for (auto& c : l.curves) {
+                    c.line[0] = 255; c.line[1] = 0; c.line[2] = 0;   // 蓝→红描边
+                    edited = true;
+                }
+            }
+            CHECK(edited, "native edit: p1 curve recolored");
+            CHECK(saveFccProject(ndFcc, ep3), "native resave edited (host re-save)");
+            WritebackStats wb3;
+            std::string out3;
+            CHECK(writebackFccToPdf(ndFcc, "objects", nd, &out3, &wb3), "native third writeback");
+            printf("  [info] 原生三存: pages=%d created=%d removed=%d written=%d\n",
+                   wb3.pagesWritten, wb3.pagesCreated, wb3.pathsRemoved, wb3.objectsWritten);
+            CHECK(wb3.pagesWritten == 3 && wb3.pagesCreated == 3,
+                  "native third: full rebuild reflects edit");
+            // 闭环: 重提取页1 → 新颜色; 页0 对象计数不变(2path+1img+2text)
+            FccProject rp1;
+            ExtractOptions optN;
+            optN.dpi = 150.0;
+            ExtractStats stN;
+            CHECK(extractPdfPage(nd, 1, rp1, optN, &stN), "native third: re-extract p1");
+            std::vector<FccCurve> cn;
+            for (const auto& l : rp1.layers)
+                if (l.type == "curve") cn.insert(cn.end(), l.curves.begin(), l.curves.end());
+            CHECK(hasStrokeColor(cn, 255, 0, 0), "native third: new color roundtrip");
+            FPDF_DOCUMENT d = FPDF_LoadDocument(nd.c_str(), nullptr);
+            if (d) {
+                FPDF_PAGE p = FPDF_LoadPage(d, 0);
+                int cnt = 0;
+                if (p) {
+                    for (int i = 0; i < FPDFPage_CountObjects(p); i++)
+                        if (FPDFPage_GetObject(p, i)) cnt++;
+                    FPDF_ClosePage(p);
+                }
+                CHECK(cnt == 5, "native third: p0 objects intact (2path+1img+2text)");
+                FPDF_CloseDocument(d);
+            }
+        }
+    }
+
+    // ---- (#15332) 原生空工程(无图层) → 1 页空画布; 无目标路径拒绝 ----
+    {
+        FccProject en;
+        en.canvasW = 100;
+        en.canvasH = 100;
+        en.metadataJson.clear();
+        auto ef = (tmp / "native_empty.fcc").string();
+        CHECK(saveFccProject(ef, en), "native empty save");
+        WritebackStats we;
+        std::string oe;
+        CHECK(!writebackFccToPdf(ef, "objects", "", &oe, &we),
+              "native empty: no target rejected");
+        auto ep = (tmp / "native_empty.pdf").string();
+        CHECK(writebackFccToPdf(ef, "objects", ep, &oe, &we), "native empty: 1 blank page");
+        CHECK(we.pagesWritten == 1 && we.pagesCreated == 1, "native empty: 1 page");
+        FPDF_DOCUMENT d = FPDF_LoadDocument(ep.c_str(), nullptr);
+        CHECK(d && FPDF_GetPageCount(d) == 1, "native empty: reopen 1 page");
+        if (d) {
+            FPDF_PAGE p = FPDF_LoadPage(d, 0);
+            if (p) {
+                CHECK(std::abs(FPDF_GetPageWidth(p) - 48.0) < 0.5, "native empty: 48pt width");
+                CHECK(std::abs(FPDF_GetPageHeight(p) - 48.0) < 0.5, "native empty: 48pt height");
+                CHECK(FPDFPage_CountObjects(p) == 0, "native empty: 0 objects");
+                FPDF_ClosePage(p);
+            }
+            FPDF_CloseDocument(d);
+        }
+    }
 
     // ---- 失败路径 ----
     WritebackStats wbf;

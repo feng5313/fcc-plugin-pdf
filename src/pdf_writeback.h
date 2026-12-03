@@ -15,6 +15,12 @@
 // 源 PDF 路径/页码/dpi 从工程 metadata(pdf_edit_source/pdf_page/pdf_dpi)解析。
 // (#2944) 逐页几何基准取 metadata pdf_pages [{"p","w","h"}](缺失则按该页实际
 //   pt 尺寸); 全部页完成后单次 SaveAsCopy 原子替换。
+// (#15332) 原生工程(metadata 无 fcc_edit_source, 另存为.pdf 目标由 overridePdf
+//   给出): 新建文档路径 — FPDF_CreateNewDocument 整份重建覆盖目标(忽略已有
+//   内容); 页几何 pt=canvasPx*72/dpi(dpi 取 pdf_dpi, 无键回退 150=编辑画布
+//   口径); 曲线层 buildPathObject/像素层(非 curve/text 有 src)按摆放矩阵
+//   NewImageObj/文本层 writePageTextObjects。导出快照语义(#3013): 不注入
+//   fcc_edit_source/基线, 工程不绑定目标, 每次另存按工程整份重建。
 #pragma once
 #include <string>
 #include "pdf_fcc_format.h"

@@ -629,14 +629,27 @@ bool pluginInit(const FccHostApi *host) {
   // 页码角标 (v8 屏幕绘制)
   host->ui_register_draw(drawOverlay, nullptr);
 
-  // i18n (v14): 翻译模板与 keybind 标签
+  // i18n (v14): 翻译模板与 keybind 标签 — 六语言齐(zh_CN/en_US/ja_JP/fr_FR/
+  // de_DE/es_ES); keybind 标签键=中文原文(宿主 keybind_system 经 _(description)
+  // 显示, 缺失回退中文); page_label 译文保留两个 %d 占位符
   host->add_translation("zh_CN", "pdf.page_label", "第 %d / %d 页");
   host->add_translation("en_US", "pdf.page_label", "Page %d / %d");
   host->add_translation("ja_JP", "pdf.page_label", "%d / %d ページ");
+  host->add_translation("fr_FR", "pdf.page_label", "Page %d / %d");
+  host->add_translation("de_DE", "pdf.page_label", "Seite %d / %d");
+  host->add_translation("es_ES", "pdf.page_label", "Página %d / %d");
+  host->add_translation("zh_CN", "PDF 下一页", "PDF 下一页");
+  host->add_translation("zh_CN", "PDF 上一页", "PDF 上一页");
   host->add_translation("en_US", "PDF 下一页", "PDF: Next Page");
   host->add_translation("en_US", "PDF 上一页", "PDF: Previous Page");
   host->add_translation("ja_JP", "PDF 下一页", "PDF: 次のページ");
   host->add_translation("ja_JP", "PDF 上一页", "PDF: 前のページ");
+  host->add_translation("fr_FR", "PDF 下一页", "PDF : page suivante");
+  host->add_translation("fr_FR", "PDF 上一页", "PDF : page précédente");
+  host->add_translation("de_DE", "PDF 下一页", "PDF: Nächste Seite");
+  host->add_translation("de_DE", "PDF 上一页", "PDF: Vorherige Seite");
+  host->add_translation("es_ES", "PDF 下一页", "PDF: página siguiente");
+  host->add_translation("es_ES", "PDF 上一页", "PDF: página anterior");
 
   host->log("[pdf] fcc_pdf_plugin v%s init OK (PDFium %s, decode DPI %.0f)",
             PDF_PLUGIN_VERSION_STR, kPdfiumVer, kDecodeDpi);
