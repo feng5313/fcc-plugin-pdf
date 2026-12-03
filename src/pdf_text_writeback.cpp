@@ -30,6 +30,32 @@ static std::u16string utf8ToUtf16(const std::string& s) {
     return w;
 }
 
+// (#2983-R5) UTF-8 → UTF-32 码点(量宽/字距 pen 推进按码点遍历; 孤代理跳过
+// 与 utf8ToUtf16 同口径 → 码点↔code unit 展开一致)
+static std::vector<uint32_t> utf8ToCps(const std::string& s) {
+    std::vector<uint32_t> cps;
+    for (size_t i = 0; i < s.size();) {
+        unsigned c = (unsigned char)s[i];
+        uint32_t cp = c; size_t adv = 1;
+        if (c >= 0xF0 && i + 3 < s.size()) { cp = ((c & 7) << 18) | ((s[i+1] & 63) << 12) | ((s[i+2] & 63) << 6) | (s[i+3] & 63); adv = 4; }
+        else if (c >= 0xE0 && i + 2 < s.size()) { cp = ((c & 15) << 12) | ((s[i+1] & 63) << 6) | (s[i+2] & 63); adv = 3; }
+        else if (c >= 0xC0 && i + 1 < s.size()) { cp = ((c & 31) << 6) | (s[i+1] & 63); adv = 2; }
+        i += adv;
+        if (cp >= 0xD800 && cp < 0xE000) continue;   // 孤代理(与 utf8ToUtf16 一致)
+        cps.push_back(cp);
+    }
+    return cps;
+}
+
+// (#2983-R5) 单字符推进宽(pt): 优先 PDFium FPDFFont_GetGlyphWidth(与 PDF 渲染
+// 同源量宽, 对齐/字距共用同一口径); 字形缺失或 API 失败 → CJK 1em/ASCII 0.5em
+// 近似(退化路径: 无字形可量, 与渲染端缺字形不占位语义相近)
+static float glyphAdvPt(FPDF_FONT font, uint32_t cp, float fontSizePt) {
+    float w = 0.f;
+    if (font && FPDFFont_GetGlyphWidth(font, cp, fontSizePt, &w)) return w;
+    return (cp >= 0x2E80) ? fontSizePt : fontSizePt * 0.5f;
+}
+
 // 字体缓存(文档级: FPDF_FONT 句柄挂 doc; Close 后对象自持引用)
 static FPDF_FONT loadFontCached(FPDF_DOCUMENT doc, const std::string& path,
                                 std::map<std::string, FPDF_FONT>& cache, int* failCount) {
@@ -57,16 +83,35 @@ static FPDF_FONT loadFontCached(FPDF_DOCUMENT doc, const std::string& path,
 }
 
 // 布局行 → 真实 PDF 文本对象(自然字距; 加边=描边渲染模式; 阴影不进 PDF→属性注记)
+// (#2983-R5) letterSpacingPt≠0: PDFium 无直接 char-spacing(Tc)设置 API →
+// FPDFText_SetPositions 在单文本对象内逐字符精确定位(pen += 字形宽+字距)。
+// 免逐字符拆对象方案(对象数膨胀 N 倍 + 重提取 runsToTextBoxes 聚合退化 +
+// 幂等 run hash 漂移风险); SetPositions 失败 → 静默回退自然字距(不比无字距差)。
+// positions 按 UTF-16 code unit 索引(PDFium 内部字符=code unit, count=N-1,
+// 首字符隐含位置 0); 代理对两 unit 同 pen 位置(整码点一次推进)。
 static FPDF_PAGEOBJECT buildLineTextObj(FPDF_DOCUMENT doc, FPDF_FONT font,
                                         float fontSizePt, const std::string& utf8,
                                         float xPt, float yPt, const uint8_t fill[4],
                                         float outlineWidthPt, const uint8_t outlineColor[4],
-                                        int* outlineCount) {
+                                        float letterSpacingPt, int* outlineCount) {
     FPDF_PAGEOBJECT t = FPDFPageObj_CreateTextObj(doc, font, fontSizePt);
     if (!t) return nullptr;
     std::u16string w = utf8ToUtf16(utf8);
     if (w.empty()) { FPDFPageObj_Destroy(t); return nullptr; }
     if (!FPDFText_SetText(t, reinterpret_cast<FPDF_WIDESTRING>(w.c_str()))) { FPDFPageObj_Destroy(t); return nullptr; }
+    if (std::fabs(letterSpacingPt) > 1e-6f) {
+        std::vector<uint32_t> cps = utf8ToCps(utf8);
+        std::vector<float> pos;   // 每 code unit 的相对 pen 位置(pt, 首个=0)
+        pos.reserve(w.size());
+        float pen = 0.f;
+        for (uint32_t cp : cps) {
+            pos.push_back(pen);
+            if (cp >= 0x10000) pos.push_back(pen);   // 代理对次 unit 同位(整码点推进)
+            pen += glyphAdvPt(font, cp, fontSizePt) + letterSpacingPt;
+        }
+        if (pos.size() == w.size() && pos.size() > 1)
+            FPDFText_SetPositions(t, &pos[1], pos.size() - 1);   // 失败=自然字距(退化)
+    }
     FPDFPageObj_Transform(t, 1, 0, 0, 1, xPt, yPt);
     FPDFPageObj_SetFillColor(t, fill[0], fill[1], fill[2], fill[3]);
     if (outlineWidthPt > 0.f) {
@@ -173,26 +218,68 @@ bool writePageTextObjects(FPDF_DOCUMENT doc, FPDF_PAGE page,
         if (!font) { buildFail++; continue; }
         float fontSizePt = (float)((double)b.fontSizePx * 72.0 / dpi);
         float outlineWidthPt = (float)((double)b.outlineWidthPx * 72.0 / dpi);
-        // 布局行(无布局 → 单行回退: 优先 OG 精确 origin 锚; 旧 框左上+0.8×字号近似)
+        // (#2983-R5) 四排版参数写回: 字距(px 画布口径 → pt 对象口径)与行距
+        // (行y间距=字号×lineHeightMul, 画布 px 空间排布沿用现有 y/py→hPt 换算;
+        // 禁止固定 1.25)
+        const float lsPx = b.letterSpacingPx;
+        const float lsPt = (float)((double)lsPx * 72.0 / dpi);
+        const float lineHpx = b.fontSizePx * b.lineHeightMul;
+        // 布局行重演(无布局 → 宿主烘焙后 .fcc lines 恒空, 只有 text+四参数):
+        // 行集合 = text 按 \n 拆分直出(不做宽度换行: wrapMode=1 语义=溢出延伸;
+        // wrapMode=0 的折行由宿主编辑器排版产 \n 已在 text 里);
+        // 首行 = OG 精确锚(#2985 现有口径: originX/baselineY=宿主 (x+originDX,
+        // y+originDY) 绝对归一化); 行距 = lineHpx; 行 x = 对齐在框内定位
         std::vector<TextLine> lines = b.lines;
         if (lines.empty()) {
-            TextLine ln;
+            float bxPx, y0Px;
             if (b.originX >= 0.f && b.baselineY >= 0.f) {   // (#2985) 原文首字符基线(精确对位)
-                ln.x = b.originX * (float)px;               // 归一化→画布像素
-                ln.y = b.baselineY * (float)py;
+                bxPx = b.originX * (float)px;               // 归一化→画布像素
+                y0Px = b.baselineY * (float)py;
             } else {
-                ln.x = b.x * (float)px;                       // 归一化→画布像素
-                ln.y = b.y * (float)py + b.fontSizePx * 0.8f; // 框顶+0.8字号≈基线
+                bxPx = b.x * (float)px;                       // 归一化→画布像素
+                y0Px = b.y * (float)py + b.fontSizePx * 0.8f; // 框顶+0.8字号≈基线
             }
-            ln.text = b.text;
-            lines.push_back(std::move(ln));
+            const float boxLpx = b.x * (float)px, boxWpx = b.w * (float)px;
+            size_t s0 = 0;
+            int li = 0;
+            do {
+                size_t nl = b.text.find('\n', s0);
+                size_t end = (nl == std::string::npos) ? b.text.size() : nl;
+                TextLine ln;
+                ln.text = b.text.substr(s0, end - s0);
+                ln.y = y0Px + (float)li * lineHpx;
+                ln.x = bxPx;
+                if (b.textAlign != 0 && boxWpx > 0.f) {
+                    // (#2983-R5) 行可视宽(与宿主 layoutTextItem::visWidth 同构:
+                    // 去尾随空格不占对齐宽, 末字距不产生墨迹从行宽扣除);
+                    // 量宽 = PDFium GetGlyphWidth(与 PDF 渲染同源) px 口径
+                    float visW = 0.f;
+                    if (!ln.text.empty()) {
+                        std::vector<uint32_t> cps = utf8ToCps(ln.text);
+                        size_t e = cps.size();
+                        while (e > 0 && cps[e - 1] == 0x20) e--;
+                        for (size_t k = 0; k < e; k++)
+                            visW += (float)((double)glyphAdvPt(font, cps[k], fontSizePt) * dpi / 72.0) + lsPx;
+                        if (e > 0) visW -= lsPx;
+                    }
+                    if (visW < boxWpx) {   // 超框退化左对齐(宿主 alignX 同构)
+                        ln.x = (b.textAlign == 1) ? boxLpx + (boxWpx - visW) * 0.5f
+                                                  : boxLpx + boxWpx - visW;
+                    }
+                }
+                lines.push_back(std::move(ln));
+                li++;
+                if (nl == std::string::npos) break;
+                s0 = nl + 1;   // 尾部 \n → 空行占行距不产对象(与宿主排版同构)
+            } while (s0 <= b.text.size());
         }
         for (const auto& ln : lines) {
             if (ln.text.empty()) continue;
             float xPt = (float)((double)ln.x / px * wPt);
             float yPt = (float)((1.0 - (double)ln.y / py) * hPt);   // 画布y↓基线 → PDF y↑
             FPDF_PAGEOBJECT t = buildLineTextObj(doc, font, fontSizePt, ln.text, xPt, yPt,
-                                                 b.color, outlineWidthPt, b.outlineColor, &outlineCnt);
+                                                 b.color, outlineWidthPt, b.outlineColor,
+                                                 lsPt, &outlineCnt);
             if (!t) { buildFail++; continue; }
             if (!FPDFPage_InsertObject(page, t)) { FPDFPageObj_Destroy(t); buildFail++; continue; }
             if (st) st->textObjectsWritten++;
