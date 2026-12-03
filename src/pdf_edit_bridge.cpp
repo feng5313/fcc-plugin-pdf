@@ -9,9 +9,10 @@
 //                          bottom-up); 该页写回基线并入主工程 sidecar; 幂等缓存。
 //   "#thN[:maxDim]"     → 单页缩略图 PNG(.fcc_cache/<stem>_pN_th<maxDim>.png)。
 //   "#bg<N>"/"#bgnt<N>"/"#bgrm<N>:<csv>" → 惰性背景 PNG(#2952 语义不变)。
-//   "#bs<N>:<keepCsv>"  → (#2966) 分层stratum PNG: 只渲染该页顶层对象序∈csv
-//                          的对象到透明底画布(主工程画布基准)PNG(.fcc_cache/
-//                          <stem>_pN_bs<keep签名>.png); keepCsv 序号与 #bgrm
+//   "#bs<N>:<keepCsv>[@M]" → (#2966) 分层stratum PNG: 只渲染该页顶层对象序∈
+//                          csv 的对象到透明底画布(主工程画布基准)PNG(.fcc_cache/
+//                          <stem>_pN_bs<keep签名>_c<canvasWxH|auto>[_d<M>].png,
+//                          #3010 渲染基准并入缓存键); keepCsv 序号与 #bgrm
 //                          rmObjs/提取侧 objIndex 同源; 供宿主逐对象像素分层。
 // saveBackToSource: writebackFccToPdf(工程 metadata 定源/模式; 按图层 page 分发回各页)
 #include "pdf_edit_bridge.h"
@@ -275,11 +276,17 @@ static std::string jsonPath(const std::string& p) {
 // 层(#2955 宿主语义: 该层无未偏离对象)。画布基准 = 主工程画布(与 #pgN 同口径;
 // 无主工程 → 0 = 该页自身画布兜底)。缓存名含 keep 集合签名(排序去重后
 // FNV-1a, 集合语义 "1,3"与"3,1"同缓存); 幂等同 #bg(产物 ≥ 源 mtime)。
+// (#3010) 缓存名并入渲染基准: _c<canvasWxH>(主工程画布) / _auto(无主工程
+// 页pt兜底, 与 #bg/看图同口径) — 键不含基准时, 工程 canvas 变化(入口页/
+// 提取代际)后旧基准缓存(mtime≥源即命中)被新基准请求命中, 返回错误尺寸像素 →
+// 宿主 resizeRgbaBilinear 非等比收割 = 编辑整页变形(与看图不一致) + 挖洞掩码
+// (画布基准)与旧墨错位 = 编辑重影。主工程 canvas 读取提前到键计算之前;
+// 未建/读取失败 → auto 不静默(stderr 各打一行)。
 // (#2983-R11) @M 分辨率档: 目标渲染长边 M 像素 — 基准画布(主工程画布; 无主
 // 工程 → 页pt@kEditDpi)等比缩放(f=M/基准长边), 矢量重光栅化放大保清晰。
-// 缓存名追加 _d<M> 段: 不同分辨率独立缓存, 防低清缓存命中高分辨率请求返回
-// 模糊层; 无 @段 = 主工程画布基准(现行为, 旧缓存名兼容命中)。M 钳制
-// ≤ kMaxRenderDim(与看图 kMaxPixels 同口径)。
+// 缓存名追加 _d<M> 段(基准段之后): 不同分辨率独立缓存, 防低清缓存命中高分辨率
+// 请求返回模糊层; 基准并入 @档键(基准变 → f=M/基准长边变 → 产物不同必须分
+// 缓存)。M 钳制 ≤ kMaxRenderDim(与看图 kMaxPixels 同口径)。
 // (#2971) 渲染经 pdfengine(Clean: 删对象仅内存态) + singleflight
 // 并发同请求去重 + 渲染计数上报(免重复渲染审计: 命中=只解码不重渲)。
 static constexpr int kMaxRenderDim = 8192;   // 单边像素上限(防 FPDFBitmap 超限)
@@ -297,11 +304,45 @@ static const char* serveStratum(const std::string& realPath, int page,
     sk.erase(std::unique(sk.begin(), sk.end()), sk.end());
     uint64_t h = 14695986419422450485ULL;
     for (int v : sk) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
-    char tag[48];
-    if (targetDim > 0)
-        snprintf(tag, sizeof tag, "_bs%llx_d%d.png", (unsigned long long)h, targetDim);
+    // (#3010) 渲染基准 = 主工程画布, 提前到缓存键之前读取(与 #pgN 同口径) —
+    // 基准并入缓存名(见上方接口注释)。projMain 与 mainProjectPathFor 同口径
+    // (同一 cacheDirFor 输入 → 同路径, 免二次探测)。
+    int canvasW = 0, canvasH = 0;
+    {
+        auto projMain = cache / pdfpaths::pdfFsPathFromUtf8(
+                pdfpaths::pdfFsPathToUtf8(src.stem()) + ".fcc");
+        const std::string projU8 = pdfpaths::pdfFsPathToUtf8(projMain);
+        std::error_code ec;
+        if (!std::filesystem::exists(projMain, ec)) {
+            fprintf(stderr, "[pdf-bridge] #bs%d 主工程未建(auto基准): %s\n",
+                    page, projU8.c_str());
+        } else {
+            pdffcc::FccProjectIn in;
+            if (!pdffcc::loadFccProjectCurves(projU8, in) ||
+                    in.canvasW <= 0 || in.canvasH <= 0) {
+                fprintf(stderr, "[pdf-bridge] #bs%d 主工程读取失败(canvas=%dx%d, "
+                                "auto基准): %s\n",
+                        page, in.canvasW, in.canvasH, projU8.c_str());
+            } else {
+                canvasW = in.canvasW;
+                canvasH = in.canvasH;
+            }
+        }
+    }
+    // (#3010) 缓存名并入渲染基准: _c<W>x<H>(主工程画布) / _auto(页pt兜底);
+    // @M 档基准段在前(_d 之前, 同需求键位): 基准变 → f=M/基准长边变 → 产物
+    // 不同必须分缓存
+    char baseTag[28];
+    if (canvasW > 0 && canvasH > 0)
+        snprintf(baseTag, sizeof baseTag, "_c%dx%d", canvasW, canvasH);
     else
-        snprintf(tag, sizeof tag, "_bs%llx.png", (unsigned long long)h);
+        snprintf(baseTag, sizeof baseTag, "_auto");
+    char tag[64];
+    if (targetDim > 0)
+        snprintf(tag, sizeof tag, "_bs%llx%s_d%d.png", (unsigned long long)h,
+                 baseTag, targetDim);
+    else
+        snprintf(tag, sizeof tag, "_bs%llx%s.png", (unsigned long long)h, baseTag);
     auto out = cache / pdfpaths::pdfFsPathFromUtf8(
             pdfpaths::pdfFsPathToUtf8(src.stem()) + "_p" + std::to_string(page) + tag);
     const std::string outU8 = pdfpaths::pdfFsPathToUtf8(out);
@@ -314,18 +355,9 @@ static const char* serveStratum(const std::string& realPath, int page,
             return outU8;
         }
         pdfengine::statAddDiskCache(false);
-        // 画布基准 = 主工程画布(宿主逐层铺同一画布, 尺寸不一致会错位; 与 #pgN 兜底
-        // 一致: 主工程未建 → 0 = renderPageStratum 内取该页自身画布)
-        int canvasW = 0, canvasH = 0;
-        {
-            auto projMain = mainProjectPathFor(src);
-            pdffcc::FccProjectIn in;
-            if (!projMain.empty() &&
-                    pdffcc::loadFccProjectCurves(pdfpaths::pdfFsPathToUtf8(projMain), in)) {
-                canvasW = in.canvasW;
-                canvasH = in.canvasH;
-            }
-        }
+        // 画布基准(#3010 已提前到键计算之前读取): canvasW/H>0 = 主工程画布
+        // (宿主逐层铺同一画布, 尺寸不一致会错位); 0 = renderPageStratum 内取
+        // 该页自身画布兜底(与 #pgN 兜底一致, 与 #bg/看图同口径)
         // (#2983-R11) 目标档: 基准画布等比缩放到长边 targetDim(renderDpi 同倍
         // 缩放, 无主工程时 pw/ph 兜底也落到目标档; canvas>0 时尺寸由 canvas 决定)
         double renderDpi = kEditDpi;

@@ -772,6 +772,48 @@ int main() {
             CHECK(makeEditProject((pdfS + "#bs0:1,").c_str()) == nullptr,
                   "#2966 尾逗号空项 → null");
 
+            // 6b) (#3010) 缓存键并入渲染基准: 有主工程 → _c<canvasWxH> 段;
+            //     无主工程(独立目录副本) → _auto 段, 兜底尺寸 = 该页 pt@150dpi
+            //     (kEditDpi, 与 #bg/看图同口径)
+            {
+                const std::string want = "_c" + std::to_string(inS.canvasW) + "x" +
+                                         std::to_string(inS.canvasH);
+                const char* ps = makeEditProject((pdfS + "#bs0:2").c_str());
+                CHECK(ps && std::string(ps).find(want) != std::string::npos,
+                      "#3010 #bs 缓存键含渲染基准段 _c<canvasWxH>");
+                std::filesystem::path dirA = tmp / "no_proj";
+                ec.clear();
+                std::filesystem::create_directories(dirA, ec);
+                auto pdfA = (dirA / "bridge_auto.pdf").string();
+                ec.clear();
+                std::filesystem::copy_file(pdfS, pdfA, ec);
+                const char* pa = ec ? nullptr
+                        : makeEditProject((pdfA + "#bs0:2").c_str());
+                CHECK(pa && *pa, "#3010 无主工程 #bs 可渲(auto 基准)");
+                if (pa) {
+                    const std::string sa(pa);
+                    CHECK(sa.find("_auto") != std::string::npos,
+                          "#3010 无主工程缓存键含 _auto 段");
+                    std::vector<uint8_t> rgbaA;
+                    int wA = 0, hA = 0;
+                    if (decodePng(sa, rgbaA, wA, hA)) {
+                        FPDF_DOCUMENT d = FPDF_LoadDocument(pdfA.c_str(), nullptr);
+                        FPDF_PAGE pg = d ? FPDF_LoadPage(d, 0) : nullptr;
+                        if (pg) {
+                            const double wPt = FPDF_GetPageWidth(pg);
+                            const double hPt = FPDF_GetPageHeight(pg);
+                            FPDF_ClosePage(pg);
+                            FPDF_CloseDocument(d);
+                            CHECK(wA == (int)(wPt * 150.0 / 72.0 + 0.5) &&
+                                  hA == (int)(hPt * 150.0 / 72.0 + 0.5),
+                                  "#3010 auto 兜底尺寸 = 页pt@150dpi(#bg/看图口径)");
+                        } else if (d) {
+                            FPDF_CloseDocument(d);
+                        }
+                    }
+                }
+            }
+
             // 7) (#2983-R11) @<M> 分辨率档: 目标渲染长边 M 像素(矢量重光栅化放大
             //    保清晰); 缓存名含 _d<M> 段(不同分辨率独立缓存, 低清不命中高清请求)
             {
