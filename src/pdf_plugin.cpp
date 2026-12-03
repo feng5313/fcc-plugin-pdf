@@ -4,7 +4,9 @@
 //
 // 功能:
 //   - register_format(".pdf", category=3 document) → 宿主将 PDF 纳入文件列表
-//   - decode_image:        目标页 150 DPI 渲染为 RGBA (宿主解码管线调用)
+//   - decode_image:        目标页 150 DPI 渲染为 RGBA (宿主解码管线调用);
+//                          (#2983-R11) path 含 "#dM" 段时按长边=M 像素目标档
+//                          光栅化(矢量放大重光栅化保清晰), 无段=默认档不变
 //   - create_thumbnail:    (#2962 宿主已接线) maxDim∈(0,2048] 低清快路径 —
 //                          宿主 decodeViaPlugin 优先本函数, Explorer 缩略图链
 //                          FccThumb.dll → fcc.exe --gen-thumb 亦落到此处
@@ -120,12 +122,19 @@ uint8_t *renderFilePage(const char *utf8Path, int pageIndex, double dpi,
 }
 
 // ---------- PDFium 渲染 (纯函数: doc → RGBA; 经 pdfengine worker 执行)
-// ---------- maxDim <= 0: 按 dpi 渲染页面 只加载/渲染 pageIndex 目标页。返回
-// malloc 分配的 RGBA 缓冲 (调用方 free), 失败返回 nullptr; doc
-// 由调用方(pdfengine)负责
+// ---------- 尺寸语义 (#2983-R11):
+//   maxDim <= 0: 按 dpi 渲染页面 (传统档, dpi>0 必需)
+//   maxDim >  0: scale = maxDim/长边pt; dpi>0 时钳制 scale ≤ dpi/72 (宿主
+//                create_thumbnail 的"不超过150DPI等效"上限档)
+//   maxDim >  0 && dpi <= 0: 目标档 — 按长边=maxDim 光栅化, 无 DPI 钳制
+//                (#dM 分辨率自适应请求: 矢量页放大重光栅化保持清晰)
+// 单边像素仍受 kMaxPixels 保护。只加载/渲染 pageIndex 目标页。返回 malloc
+// 分配的 RGBA 缓冲 (调用方 free), 失败返回 nullptr; doc 由调用方(pdfengine)负责
 uint8_t *renderDocPage(FPDF_DOCUMENT doc, int pageIndex, double dpi, int maxDim,
                        int *outW, int *outH) {
   uint8_t *result = nullptr;
+  if (dpi <= 0.0 && maxDim <= 0)
+    return nullptr; // 防呆: 无 DPI 无目标尺寸
   FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
   pdfengine::statAddPageLoad();
   if (page) {
@@ -400,15 +409,28 @@ void pluginUpdate(double /*curTime*/) {
 
 // ---------- FccFileFormatPluginFuncs ----------
 
-// 拆虚拟页条目键: "path#pN"(N=0-based页号) → 物理路径+页号; 无后缀页=-1。
-// 宿主多页列表的条目 source 串带页键, 所有文件入口统一先拆。
+// 拆虚拟页条目键+分辨率档 (#2983-R11): "path#pN#dM" → 物理路径 + 页号(N=0-based)
+// + 目标渲染长边像素 M。无 #p 段页=-1; 无 #d 段档=0(=默认 kDecodeDpi 行为,
+// 向后兼容)。#dM 语义: 页面等比光栅化到长边=M 像素(矢量重光栅化, 放大保
+// 清晰), 不受 150DPI 钳制; M 由宿主按显示缩放需求拼入(宿主缓存键=path 含
+// #dM, 不同分辨率天然独立缓存)。M 非法(<=0)视同无 #d 段。
+// 解析顺序: 先剥 #d 段再剥 #p 段 — "#pN#dM" 形态下 #d 在 #p 之后, 先 resize
+// #p 会连带截掉 #d(实测 #p2#d600 丢档回落默认); 协议段顺序宿主固定 #p→#d。
 static void splitPageKey(const char *pathKey, std::string &outReal,
-                         int &outPage) {
+                         int &outPage, int &outReqDim) {
   outReal.clear();
   outPage = -1;
+  outReqDim = 0;
   if (!pathKey)
     return;
   outReal = pathKey;
+  auto hd = outReal.find("#d");
+  if (hd != std::string::npos) {
+    outReqDim = atoi(outReal.c_str() + hd + 2);
+    outReal.resize(hd);
+    if (outReqDim < 0)
+      outReqDim = 0;
+  }
   auto hp = outReal.find("#p");
   if (hp != std::string::npos) {
     outPage = atoi(outReal.c_str() + hp + 2);
@@ -424,12 +446,18 @@ bool ffDecodeImage(const char *path, uint8_t **outPixels, int *outW, int *outH,
     return false;
   *outPixels = nullptr;
   std::string real;
-  int page;
-  splitPageKey(path, real, page);
+  int page, reqDim;
+  splitPageKey(path, real, page, reqDim);
   if (page < 0)
     page = 0; // 无页键=物理条目=首页
-  uint8_t *px = renderFilePage(real.c_str(), page, kDecodeDpi, 0, outW, outH,
-                               "文件读取失败");
+  // #dM (#2983-R11): 目标渲染长边像素档 — 矢量重光栅化, 放大保清晰;
+  // 无 #d 段=默认 150DPI 档 (向后兼容行为不变)
+  uint8_t *px =
+      reqDim > 0
+          ? renderFilePage(real.c_str(), page, 0, reqDim, outW, outH,
+                           "文件读取失败")
+          : renderFilePage(real.c_str(), page, kDecodeDpi, 0, outW, outH,
+                           "文件读取失败");
   if (!px)
     return false;
   *outPixels = px;
@@ -456,10 +484,11 @@ bool ffCreateThumbnail(const char *path, uint8_t **outPixels, int *outW,
     return false;
   *outPixels = nullptr;
   std::string real;
-  int page;
-  splitPageKey(path, real, page);
+  int page, reqDim;
+  splitPageKey(path, real, page, reqDim);
   if (page < 0)
     page = 0; // 无页键条目缩略图=首页
+  (void)reqDim; // #dM 档对缩略图无意义: maxDim 参数是宿主显式上限(钳150DPI)
   uint8_t *px =
       renderFilePage(real.c_str(), page, kDecodeDpi, maxDim, outW, outH);
   if (!px)
@@ -474,8 +503,8 @@ bool ffGetMetadata(const char *path, char *outBuf, int outBufSize) {
     return false;
   outBuf[0] = '\0';
   std::string real;
-  int pageIgnored;
-  splitPageKey(path, real, pageIgnored);
+  int pageIgnored, dimIgnored;
+  splitPageKey(path, real, pageIgnored, dimIgnored);
   return pdfengine::runWithDoc(
       real, pdfengine::DocUse::Clean, [&](FPDF_DOCUMENT doc) {
         bool ok = false;
@@ -503,20 +532,28 @@ int ffPageCount(const char *path) {
   if (s_fccHost)
     s_fccHost->log("[pdf][pg] ffPageCount called: %s", path);
   std::string real;
-  int pageIgnored;
-  splitPageKey(path, real, pageIgnored);
+  int pageIgnored, dimIgnored;
+  splitPageKey(path, real, pageIgnored, dimIgnored);
   return pdfengine::runWithDoc(
       real, pdfengine::DocUse::Clean,
       [](FPDF_DOCUMENT doc) { return FPDF_GetPageCount(doc); });
 }
 
-// 指定页提取(看图/编辑入口): engine 常驻 doc 只渲染该页, DPI/像素上限语义不变
+// 指定页提取(看图/编辑入口): engine 常驻 doc 只渲染该页。path 含 #dM 段时
+// (#2983-R11) 按目标长边像素档光栅化(宿主升档请求, 宿主缓存键含 #dM 天然
+// 分辨率隔离); 无段=默认 150DPI 档(语义不变)
 bool ffExtractPage(const char *path, int pageIndex, uint8_t **outPixels,
                    int *outW, int *outH) {
   if (!path || !outPixels || !outW || !outH || pageIndex < 0)
     return false;
   *outPixels = nullptr;
-  uint8_t *px = renderFilePage(path, pageIndex, kDecodeDpi, 0, outW, outH);
+  std::string real;
+  int pageIgnored, reqDim;
+  splitPageKey(path, real, pageIgnored, reqDim); // 页号以参数为准, 剥#pN#dM
+  uint8_t *px =
+      reqDim > 0
+          ? renderFilePage(real.c_str(), pageIndex, 0, reqDim, outW, outH)
+          : renderFilePage(real.c_str(), pageIndex, kDecodeDpi, 0, outW, outH);
   if (!px)
     return false;
   *outPixels = px;

@@ -771,6 +771,126 @@ int main() {
                   "#2966 无冒号形态 → null");
             CHECK(makeEditProject((pdfS + "#bs0:1,").c_str()) == nullptr,
                   "#2966 尾逗号空项 → null");
+
+            // 7) (#2983-R11) @<M> 分辨率档: 目标渲染长边 M 像素(矢量重光栅化放大
+            //    保清晰); 缓存名含 _d<M> 段(不同分辨率独立缓存, 低清不命中高清请求)
+            {
+                const int M1 = 600, M2 = 1200;   // 两档独立验证
+                const int canvasLong = std::max(inS.canvasW, inS.canvasH);
+                const int canvasShort = std::min(inS.canvasW, inS.canvasH);
+                // keep=全部对象: @档渲染长边=M, 宽等比(±2px 舍入容差)
+                // (返回值是 thread_local 静态缓冲: 每次调用立即拷贝, 后续调用覆盖)
+                std::string s600, s1200;
+                {
+                    const char* p = makeEditProject((pdfS + "#bs0:0,1,2,3@" +
+                                                     std::to_string(M1)).c_str());
+                    s600 = p ? std::string(p) : "";
+                }
+                {
+                    const char* p = makeEditProject((pdfS + "#bs0:0,1,2,3@" +
+                                                     std::to_string(M2)).c_str());
+                    s1200 = p ? std::string(p) : "";
+                }
+                CHECK(!s600.empty() && !s1200.empty(),
+                      "#2983-R11 #bs@M 两档均产 PNG");
+                CHECK(s600.find("_d" + std::to_string(M1) + ".png") != std::string::npos &&
+                      s1200.find("_d" + std::to_string(M2) + ".png") != std::string::npos,
+                      "#2983-R11 #bs 缓存名含分辨率维度 _d<M>");
+                CHECK(s600 != s1200, "#2983-R11 两档缓存文件独立(低清不命中高清)");
+                std::vector<uint8_t> r600, r1200;
+                int w600 = 0, h600 = 0, w1200 = 0, h1200 = 0;
+                CHECK(!s600.empty() && decodePng(s600, r600, w600, h600),
+                      "#2983-R11 @600 PNG 可解码");
+                CHECK(!s1200.empty() && decodePng(s1200, r1200, w1200, h1200),
+                      "#2983-R11 @1200 PNG 可解码");
+                if (!r600.empty() && !r1200.empty()) {
+                    const int long600 = std::max(w600, h600);
+                    const int short600 = std::min(w600, h600);
+                    const int long1200 = std::max(w1200, h1200);
+                    const int short1200 = std::min(w1200, h1200);
+                    CHECK(std::abs(long600 - M1) <= 2,
+                          "#2983-R11 @600 渲染长边=600(±2 舍入)");
+                    CHECK(std::abs(long1200 - M2) <= 2,
+                          "#2983-R11 @1200 渲染长边=1200(±2 舍入)");
+                    // 宽度按画布等比(与基准同比例, ±2px)
+                    const double baseRatio = (double)canvasShort / canvasLong;
+                    CHECK(std::abs(short600 - (int)(M1 * baseRatio + 0.5)) <= 2,
+                          "#2983-R11 @600 宽度按画布等比");
+                    CHECK(std::abs(short1200 - (int)(M2 * baseRatio + 0.5)) <= 2,
+                          "#2983-R11 @1200 宽度按画布等比");
+                    CHECK(r1200.size() > r600.size() * 3,
+                          "#2983-R11 高档像素量 ≈ 4x 低档(2x 边长)");
+                    // 两档均有对象内容(RED 图像像素, 高档更细=重光栅化非拉伸)
+                    auto countRed = [](const std::vector<uint8_t>& a) -> long {
+                        long red = 0;
+                        for (size_t i = 0; i < a.size(); i += 4)
+                            if (a[i] > 150 && a[i + 1] < 80 && a[i + 2] < 80 &&
+                                a[i + 3] > 200) red++;
+                        return red;
+                    };
+                    CHECK(countRed(r600) > 500, "#2983-R11 @600 含对象内容(RED 像素)");
+                    CHECK(countRed(r1200) > countRed(r600) * 2,
+                          "#2983-R11 @1200 内容像素 ≈ 4x @600(按比例细化)");
+                    // 幂等: @档二次调用命中缓存不重渲染
+                    std::error_code e1, e2;
+                    auto m1 = std::filesystem::last_write_time(s600, e1);
+                    const char* p600b = makeEditProject((pdfS + "#bs0:0,1,2,3@" +
+                                                         std::to_string(M1)).c_str());
+                    auto m2 = std::filesystem::last_write_time(s600, e2);
+                    CHECK(p600b && std::string(p600b) == s600 && !e1 && !e2 && m1 == m2,
+                          "#2983-R11 @档缓存命中不重渲染");
+                }
+                // @档与无@段(主工程画布基准)产物尺寸不同 → 档位语义生效
+                {
+                    std::string sdflt;
+                    {
+                        const char* p = makeEditProject((pdfS + "#bs0:0,1,2,3").c_str());
+                        sdflt = p ? std::string(p) : "";
+                    }
+                    CHECK(!sdflt.empty(), "#2983-R11 无@段主画布档 PNG");
+                    std::vector<uint8_t> rd;
+                    int wd = 0, hd = 0;
+                    if (!sdflt.empty() && decodePng(sdflt, rd, wd, hd))
+                        CHECK(std::abs(std::max(wd, hd) - canvasLong) <= 2 &&
+                              std::max(w600, h600) != std::max(wd, hd),
+                              "#2983-R11 无@段=主画布档(与@M档尺寸不同, 旧缓存名兼容)");
+                }
+                // #bg@M 与同 M 的 #bs@M 渲染尺寸一致(宿主分层叠加对齐口径)
+                {
+                    const char* pbg6 = makeEditProject((pdfS + "#bg0@" +
+                                                        std::to_string(M1)).c_str());
+                    CHECK(pbg6 && *pbg6, "#2983-R11 #bg@600 产 PNG");
+                    std::string sbg6 = pbg6 ? std::string(pbg6) : "";
+                    CHECK(sbg6.find("_bg_d" + std::to_string(M1) + ".png") !=
+                              std::string::npos,
+                          "#2983-R11 #bg 缓存名含分辨率维度 _d<M>");
+                    std::vector<uint8_t> rb;
+                    int wb = 0, hb = 0;
+                    if (!sbg6.empty() && decodePng(sbg6, rb, wb, hb)) {
+                        CHECK(wb == w600 && hb == h600,
+                              "#2983-R11 #bg@M 与 #bs@M 同尺寸(分层叠加对齐)");
+                        CHECK(std::abs(std::max(wb, hb) - M1) <= 2,
+                              "#2983-R11 #bg@600 渲染长边=600");
+                    }
+                    // #bg@M 幂等缓存
+                    std::error_code e1, e2;
+                    auto m1 = std::filesystem::last_write_time(sbg6, e1);
+                    const char* pbg6b = makeEditProject((pdfS + "#bg0@" +
+                                                         std::to_string(M1)).c_str());
+                    auto m2 = std::filesystem::last_write_time(sbg6, e2);
+                    CHECK(pbg6b && std::string(pbg6b) == sbg6 && !e1 && !e2 && m1 == m2,
+                          "#2983-R11 #bg@M 缓存命中不重渲染");
+                }
+                // 非法 @段(@0/@x)→ 整串非 token → 物理路径(不存在) → null
+                CHECK(makeEditProject((pdfS + "#bs0:1,2@0").c_str()) == nullptr,
+                      "#2983-R11 @0 无效档 → 非协议");
+                CHECK(makeEditProject((pdfS + "#bs0:1,2@x").c_str()) == nullptr,
+                      "#2983-R11 @x 非数字 → 非协议");
+                // keep 越界在 @档下同样拒绝
+                CHECK(makeEditProject((pdfS + "#bs0:99@" +
+                                       std::to_string(M1)).c_str()) == nullptr,
+                      "#2983-R11 @档 keep 越界 → null");
+            }
         }
     }
 

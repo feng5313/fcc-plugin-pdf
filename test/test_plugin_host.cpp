@@ -106,6 +106,21 @@ static bool rowHasDark(const uint8_t* rgba, int w, int y, int x0, int x1) {
  return false;
 }
 
+// (#2983-R11) 区域内暗像素计数 — 降档渲染后笔画像素占比低, 均值阈值不适配
+// (#d600 档笔画~8% 区域面积 → 均值~238, 但暗核心像素仍稳定存在)
+static long regionDarkCount(const uint8_t* rgba, int w, int h,
+                            int x0, int y0, int x1, int y1) {
+    x0 = clampi(x0, 0, w - 1); y0 = clampi(y0, 0, h - 1);
+    x1 = clampi(x1, 1, w); y1 = clampi(y1, 1, h);
+    long n = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t* p = rgba + ((size_t)y * w + x) * 4;
+            if (p[0] < 100 && p[1] < 100 && p[2] < 100) ++n;
+        }
+    return n;
+}
+
 // ---------- main ----------
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // 崩溃时输出不丢失(定位用)
@@ -317,6 +332,128 @@ int main(int argc, char** argv) {
                    tw, th, dw, dh);
         }
         ff->free_pixels(t); ff->free_pixels(d);
+    }
+
+    // ---- (#2983-R11) #dM 分辨率档: decode_image/extract_page path 含 "#dM" 段 →
+    //      按长边=M 像素目标档光栅化(矢量重光栅化, 放大保清晰); 无段=默认150DPI
+    //      (向后兼容)。A4 595x842pt: #d600→424x600, #d3508(=2x150DPI)→2480x3508 ----
+    if (ff->decode_image) {
+        // 1) 低档 #d600: 尺寸按比例 + orig=渲染尺寸 + 内容有效(笔画/白底)
+        uint8_t* p600 = nullptr;
+        int w6 = 0, h6 = 0, ow6 = 0, oh6 = 0;
+        const std::string key600 = std::string(pdfPath) + "#d600";
+        if (!ff->decode_image(key600.c_str(), &p600, &w6, &h6, &ow6, &oh6) || !p600) {
+            printf("FAIL: decode_image(#d600)\n"); ++failed;
+        } else {
+            printf("[OK] decode_image(#d600): %dx%d (orig %dx%d)\n", w6, h6, ow6, oh6);
+            if (h6 != 600 || abs(w6 - 424) > 2) {
+                printf("FAIL: #d600 尺寸 %dx%d 期望 424x600 (A4 长边=600 等比)\n", w6, h6);
+                ++failed;
+            }
+            if (ow6 != w6 || oh6 != h6) {
+                printf("FAIL: #d600 orig 尺寸不一致\n"); ++failed;
+            }
+            double centerM = regionMean(p600, w6, h6, w6 / 2 - 80, h6 / 2 - 80,
+                                        w6 / 2 + 80, h6 / 2 + 80);
+            double bgM = regionMean(p600, w6, h6, 60, 60, w6 - 60, 150);
+            long darkC = regionDarkCount(p600, w6, h6, w6 / 2 - 80, h6 / 2 - 80,
+                                         w6 / 2 + 80, h6 / 2 + 80);
+            printf("     中心亮度=%.0f 背景=%.0f 中心暗像素=%ld\n", centerM, bgM, darkC);
+            if (bgM < 240) { printf("FAIL: #d600 背景非白 (%.0f)\n", bgM); ++failed; }
+            if (darkC < 50) { printf("FAIL: #d600 中心无笔画核心 (暗像素=%ld)\n", darkC); ++failed; }
+            ff->free_pixels(p600);
+        }
+        // 2) 高档 #d3508 (2x150DPI): 尺寸按比例放大=重光栅化非拉伸(2x 边长)
+        uint8_t* p35 = nullptr;
+        int w35 = 0, h35 = 0, ow35 = 0, oh35 = 0;
+        const std::string key3508 = std::string(pdfPath) + "#d3508";
+        if (!ff->decode_image(key3508.c_str(), &p35, &w35, &h35, &ow35, &oh35) || !p35) {
+            printf("FAIL: decode_image(#d3508)\n"); ++failed;
+        } else {
+            printf("[OK] decode_image(#d3508): %dx%d (orig %dx%d)\n", w35, h35, ow35, oh35);
+            if (h35 != 3508 || abs(w35 - 2480) > 4) {
+                printf("FAIL: #d3508 尺寸 %dx%d 期望 2480x3508 (2x 150DPI 档)\n", w35, h35);
+                ++failed;
+            }
+            long dark35 = regionDarkCount(p35, w35, h35, w35 / 2 - 400, h35 / 2 - 400,
+                                          w35 / 2 + 400, h35 / 2 + 400);
+            printf("     中心暗像素=%ld\n", dark35);
+            if (dark35 < 500) { printf("FAIL: #d3508 中心无笔画核心 (暗像素=%ld)\n", dark35); ++failed; }
+            ff->free_pixels(p35);
+        }
+        // 3) 页键+分辨率档叠加: "#p2#d600" → 第3页长边600
+        uint8_t* pp = nullptr;
+        int wp = 0, hp = 0, owp = 0, ohp = 0;
+        const std::string keyP2 = std::string(pdfPath) + "#p2#d600";
+        if (!ff->decode_image(keyP2.c_str(), &pp, &wp, &hp, &owp, &ohp) || !pp) {
+            printf("FAIL: decode_image(#p2#d600)\n"); ++failed;
+        } else {
+            // 第3页中心应为大数字3(笔画)
+            long c = regionDarkCount(pp, wp, hp, wp / 2 - 80, hp / 2 - 80,
+                                     wp / 2 + 80, hp / 2 + 80);
+            printf("[OK] decode_image(#p2#d600): %dx%d 中心暗像素=%ld\n", wp, hp, c);
+            if (hp != 600 || abs(wp - 424) > 2) {
+                printf("FAIL: #p2#d600 尺寸 %dx%d 期望 424x600\n", wp, hp);
+                ++failed;
+            }
+            if (c < 50) { printf("FAIL: #p2#d600 第3页中心无笔画核心\n"); ++failed; }
+            ff->free_pixels(pp);
+        }
+        // 4) extract_page 带 #dM 档: 页号参数优先, path 剥后缀
+        if (ff->extract_page) {
+            uint8_t* ep = nullptr;
+            int ew = 0, eh = 0;
+            const std::string keyE = std::string(pdfPath) + "#d600";
+            if (!ff->extract_page(keyE.c_str(), 3, &ep, &ew, &eh) || !ep) {
+                printf("FAIL: extract_page(#d600, 3)\n"); ++failed;
+            } else {
+                long c = regionDarkCount(ep, ew, eh, ew / 2 - 80, eh / 2 - 80,
+                                         ew / 2 + 80, eh / 2 + 80);
+                printf("[OK] extract_page(#d600, 3): %dx%d 中心暗像素=%ld\n", ew, eh, c);
+                if (eh != 600 || abs(ew - 424) > 2) {
+                    printf("FAIL: extract_page #d600 尺寸 %dx%d 期望 424x600\n", ew, eh);
+                    ++failed;
+                }
+                if (c < 50) { printf("FAIL: extract_page #d600 第4页中心无笔画核心\n"); ++failed; }
+                ff->free_pixels(ep);
+            }
+        }
+        // 5) #d0 无效档 → 默认 150DPI 行为(向后兼容)
+        {
+            uint8_t* pd = nullptr;
+            int wdd = 0, hdd = 0, owd = 0, ohd = 0;
+            const std::string keyD0 = std::string(pdfPath) + "#d0";
+            if (!ff->decode_image(keyD0.c_str(), &pd, &wdd, &hdd, &owd, &ohd) || !pd) {
+                printf("FAIL: decode_image(#d0)\n"); ++failed;
+            } else {
+                if (wdd != 1240 || hdd != 1754) {
+                    printf("FAIL: #d0 应回落默认档 1240x1754, 实得 %dx%d\n", wdd, hdd);
+                    ++failed;
+                } else {
+                    printf("[OK] decode_image(#d0) = 默认 150DPI 档 1240x1754\n");
+                }
+                ff->free_pixels(pd);
+            }
+        }
+        // 6) create_thumbnail 的 #dM 被忽略: maxDim 参数钳制优先(缩略图语义不变)
+        if (ff->create_thumbnail) {
+            uint8_t* t = nullptr;
+            int tw = 0, th = 0;
+            const std::string keyT = std::string(pdfPath) + "#p1#d3000";
+            if (!ff->create_thumbnail(keyT.c_str(), &t, &tw, &th, 256) || !t) {
+                printf("FAIL: create_thumbnail(#d3000, 256)\n"); ++failed;
+            } else {
+                if (th > 256 || tw > 256) {
+                    printf("FAIL: create_thumbnail 输出 %dx%d 超过 maxDim=256 (#dM 应被忽略)\n",
+                           tw, th);
+                    ++failed;
+                } else {
+                    printf("[OK] create_thumbnail(#p1#d3000, 256)=%dx%d (maxDim 参数优先)\n",
+                           tw, th);
+                }
+                ff->free_pixels(t);
+            }
+        }
     }
 
     // ---- 耗时基准 (#2965 轻量化验收: 改动前后对比数据) ----

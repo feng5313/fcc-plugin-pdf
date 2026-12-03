@@ -189,8 +189,28 @@ static bool fccRevCurrent(const std::filesystem::path& fcc) {
     return metaRevCurrent(meta);
 }
 
-// 已知后缀形态: bg* | pg<数字> | th<数字>[:<数字>] | bs<数字>[:<csv>] | p<数字> | <数字>
-static bool isSuffixToken(const std::string& t) {
+// (#2983-R11) 剥尾部 "@<digits>" 分辨率档段: "bs4:1,3@600" → body="bs4:1,3",
+// outM=600(目标渲染长边像素, 矢量重光栅化保清晰)。返回 false = @后非纯数字
+// 或 @0(无效档) → 整串按物理路径处理; 无 @段返回 true 且 outM=0(默认行为)。
+static bool splitResTag(const std::string& t, std::string& body, int& outM) {
+    body = t;
+    outM = 0;
+    auto at = body.rfind('@');
+    if (at == std::string::npos) return true;
+    std::string ds = body.substr(at + 1);
+    if (ds.empty() || ds.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    outM = atoi(ds.c_str());
+    body.resize(at);
+    return outM > 0;
+}
+
+// 已知后缀形态: bg*[@N] | pg<数字> | th<数字>[:<数字>][@N] | bs<数字>[:<csv>][@N]
+//               | p<数字> | <数字>   (@N=可选分辨率档段, #2983-R11)
+static bool isSuffixToken(const std::string& t0) {
+    std::string t;
+    int resDim = 0;
+    if (!splitResTag(t0, t, resDim)) return false;
     if (t.empty()) return false;
     if (t.rfind("bg", 0) == 0) return true;
     if (t.rfind("pg", 0) == 0)
@@ -228,6 +248,20 @@ static bool isSuffixToken(const std::string& t) {
     return i < t.size() && t.find_first_not_of("0123456789", i) == std::string::npos;
 }
 
+// (#2983-R11) 页长边 pt(分辨率档换算基准; engine 常驻 doc 结构访问, 不渲染)
+static double pageLongSidePt(const std::string& realPath, int page) {
+    return pdfengine::runWithDoc(
+        realPath, pdfengine::DocUse::Clean, [&](FPDF_DOCUMENT doc) -> double {
+            FPDF_PAGE pg = FPDF_LoadPage(doc, page);
+            pdfengine::statAddPageLoad();
+            if (!pg) return 0.0;
+            const double w = FPDF_GetPageWidth(pg);
+            const double h = FPDF_GetPageHeight(pg);
+            FPDF_ClosePage(pg);
+            return w > h ? w : h;
+        });
+}
+
 // JSON 路径串(反斜杠 → 正斜杠, 免转义)
 static std::string jsonPath(const std::string& p) {
     std::string s = p;
@@ -235,17 +269,24 @@ static std::string jsonPath(const std::string& p) {
     return s;
 }
 
-// (#2966) "#bs<N>:<keepCsv>": 分层stratum渲染 — 只渲染该页顶层对象序∈keepCsv
-// 的对象到**透明底**画布尺寸 PNG(其余对象全删), 供宿主把页面拆成与内部对象
-// 一一对应的像素层(stratum 叠加 = 与看图一致)。keepCsv 空("#bsN:")=全透明层
-// (#2955 宿主语义: 该层无未偏离对象)。画布基准 = 主工程画布(与 #pgN 同口径;
+// (#2966) "#bs<N>:<keepCsv>[@<M>]": 分层stratum渲染 — 只渲染该页顶层对象序∈
+// keepCsv 的对象到**透明底**画布尺寸 PNG(其余对象全删), 供宿主把页面拆成与内部
+// 对象一一对应的像素层(stratum 叠加 = 与看图一致)。keepCsv 空("#bsN:")=全透明
+// 层(#2955 宿主语义: 该层无未偏离对象)。画布基准 = 主工程画布(与 #pgN 同口径;
 // 无主工程 → 0 = 该页自身画布兜底)。缓存名含 keep 集合签名(排序去重后
 // FNV-1a, 集合语义 "1,3"与"3,1"同缓存); 幂等同 #bg(产物 ≥ 源 mtime)。
-// (#2971) 渲染经 pdfengine(Destructive: 删对象改 doc 用后即弃) + singleflight
+// (#2983-R11) @M 分辨率档: 目标渲染长边 M 像素 — 基准画布(主工程画布; 无主
+// 工程 → 页pt@kEditDpi)等比缩放(f=M/基准长边), 矢量重光栅化放大保清晰。
+// 缓存名追加 _d<M> 段: 不同分辨率独立缓存, 防低清缓存命中高分辨率请求返回
+// 模糊层; 无 @段 = 主工程画布基准(现行为, 旧缓存名兼容命中)。M 钳制
+// ≤ kMaxRenderDim(与看图 kMaxPixels 同口径)。
+// (#2971) 渲染经 pdfengine(Clean: 删对象仅内存态) + singleflight
 // 并发同请求去重 + 渲染计数上报(免重复渲染审计: 命中=只解码不重渲)。
+static constexpr int kMaxRenderDim = 8192;   // 单边像素上限(防 FPDFBitmap 超限)
 static const char* serveStratum(const std::string& realPath, int page,
-                                const std::vector<int>& keep) {
+                                const std::vector<int>& keep, int targetDim) {
     if (realPath.empty() || page < 0) return nullptr;   // keep 空集=全透明层(合法)
+    if (targetDim > kMaxRenderDim) targetDim = kMaxRenderDim;
     std::filesystem::path src = pdfpaths::pdfFsPathFromUtf8(realPath);
     bool okDir = false;
     auto cache = cacheDirFor(src, &okDir);
@@ -256,8 +297,11 @@ static const char* serveStratum(const std::string& realPath, int page,
     sk.erase(std::unique(sk.begin(), sk.end()), sk.end());
     uint64_t h = 14695986419422450485ULL;
     for (int v : sk) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
-    char tag[32];
-    snprintf(tag, sizeof tag, "_bs%llx.png", (unsigned long long)h);
+    char tag[48];
+    if (targetDim > 0)
+        snprintf(tag, sizeof tag, "_bs%llx_d%d.png", (unsigned long long)h, targetDim);
+    else
+        snprintf(tag, sizeof tag, "_bs%llx.png", (unsigned long long)h);
     auto out = cache / pdfpaths::pdfFsPathFromUtf8(
             pdfpaths::pdfFsPathToUtf8(src.stem()) + "_p" + std::to_string(page) + tag);
     const std::string outU8 = pdfpaths::pdfFsPathToUtf8(out);
@@ -282,8 +326,32 @@ static const char* serveStratum(const std::string& realPath, int page,
                 canvasH = in.canvasH;
             }
         }
+        // (#2983-R11) 目标档: 基准画布等比缩放到长边 targetDim(renderDpi 同倍
+        // 缩放, 无主工程时 pw/ph 兜底也落到目标档; canvas>0 时尺寸由 canvas 决定)
+        double renderDpi = kEditDpi;
+        if (targetDim > 0) {
+            double baseLong = 0;
+            if (canvasW > 0 && canvasH > 0) {
+                baseLong = (double)std::max(canvasW, canvasH);
+            } else {
+                baseLong = pageLongSidePt(realPath, page) * kEditDpi / 72.0;
+            }
+            if (baseLong <= 0) {
+                fprintf(stderr, "[pdf-bridge] #bs%d 基准尺寸不可得, 拒绝@%d: %s\n",
+                        page, targetDim, realPath.c_str());
+                return {};
+            }
+            const double f = (double)targetDim / baseLong;
+            renderDpi = kEditDpi * f;
+            if (canvasW > 0 && canvasH > 0) {
+                canvasW = (int)(canvasW * f + 0.5);
+                canvasH = (int)(canvasH * f + 0.5);
+                if (canvasW < 1) canvasW = 1;
+                if (canvasH < 1) canvasH = 1;
+            }
+        }
         pdfvec::PageBg st;
-        if (!pdfvec::renderPageStratum(realPath, page, sk, canvasW, canvasH, kEditDpi, st)) {
+        if (!pdfvec::renderPageStratum(realPath, page, sk, canvasW, canvasH, renderDpi, st)) {
             fprintf(stderr, "[pdf-bridge] #bs%d stratum渲染失败: %s keep=%d\n",
                     page, realPath.c_str(), (int)sk.size());
             return {};
@@ -301,8 +369,12 @@ static const char* serveStratum(const std::string& realPath, int page,
             return {};
         }
         pdfengine::statLog("bs-render");
-        fprintf(stderr, "[pdf-bridge] #bs%d stratum: %s (%dx%d keep=%d)\n",
-                page, outU8.c_str(), st.w, st.h, (int)sk.size());
+        if (targetDim > 0)
+            fprintf(stderr, "[pdf-bridge] #bs%d stratum: %s (%dx%d keep=%d @%d)\n",
+                    page, outU8.c_str(), st.w, st.h, (int)sk.size(), targetDim);
+        else
+            fprintf(stderr, "[pdf-bridge] #bs%d stratum: %s (%dx%d keep=%d)\n",
+                    page, outU8.c_str(), st.w, st.h, (int)sk.size());
         return outU8;
     });
     return r.empty() ? nullptr : setBuf(r);
@@ -466,22 +538,30 @@ const char* makeEditProject(const char* sourcePath) {
         }
     }
 
-    // ---- #bg<N> / #bgnt<N> / #bgrm<N>:<csv> — 惰性背景(#2952 语义不变) ----
+    // ---- #bg<N>[@<M>] / #bgnt<N>[@<M>] / #bgrm<N>:<csv>[@<M>] — 惰性背景
+    //      (#2952 语义不变; #2983-R11 可选 @M 目标渲染长边像素档) ----
     if (token.rfind("bg", 0) == 0) {
-        // token 已剥去 '#': "bgN"/"bgntN"/"bgrmN:<csv>" → 数字起始偏移 = 2 (+2 变体)
-        bool removeAllText = token.compare(2, 2, "nt") == 0;
-        bool rmMode = token.compare(2, 2, "rm") == 0;
+        // (#2983-R11) 先剥 @M 分辨率档段, 主体解析与旧形态完全一致
+        std::string body;
+        int targetDim = 0;
+        if (!splitResTag(token, body, targetDim)) {
+            fprintf(stderr, "[pdf-bridge] #bg 拒绝(@段非法): token=%s\n", token.c_str());
+            return nullptr;   // isSuffixToken 已拦, 防御性兜底
+        }
+        // body 已剥去 '#': "bgN"/"bgntN"/"bgrmN:<csv>" → 数字起始偏移 = 2 (+2 变体)
+        bool removeAllText = body.compare(2, 2, "nt") == 0;
+        bool rmMode = body.compare(2, 2, "rm") == 0;
         size_t numOff = 2 + ((removeAllText || rmMode) ? 2 : 0);
-        int bgPage = atoi(token.c_str() + numOff);
-        std::string tag = "_bg.png";
+        int bgPage = atoi(body.c_str() + numOff);
+        std::string tagBase = "_bg";
         std::vector<int> rmObjs;
         if (rmMode) {
-            size_t colon = token.find(':', numOff);
+            size_t colon = body.find(':', numOff);
             if (colon != std::string::npos) {
                 size_t q = colon + 1;
-                while (q < token.size()) {
-                    size_t comma = token.find(',', q);
-                    rmObjs.push_back(atoi(token.c_str() + q));
+                while (q < body.size()) {
+                    size_t comma = body.find(',', q);
+                    rmObjs.push_back(atoi(body.c_str() + q));
                     if (comma == std::string::npos) break;
                     q = comma + 1;
                 }
@@ -490,11 +570,16 @@ const char* makeEditProject(const char* sourcePath) {
             uint64_t h = 14695986419422450485ULL;
             for (int v : rmObjs) { h ^= (uint64_t)(unsigned)v; h *= 1099511628211ULL; }
             char tb[32];
-            snprintf(tb, sizeof tb, "_rm%llx.png", (unsigned long long)h);
-            tag = tb;
+            snprintf(tb, sizeof tb, "_rm%llx", (unsigned long long)h);
+            tagBase = tb;
         } else if (removeAllText) {
-            tag = "_bgnt.png";
+            tagBase = "_bgnt";
         }
+        // (#2983-R11) 缓存名含分辨率维度: 不同分辨率独立缓存, 防低清缓存命中
+        // 高分辨率请求返回模糊背景; 无 @段 = 旧缓存名(兼容命中)
+        if (targetDim > kMaxRenderDim) targetDim = kMaxRenderDim;
+        const std::string tag = tagBase +
+            (targetDim > 0 ? "_d" + std::to_string(targetDim) : "") + ".png";
         auto hashPos2 = real.find("#p");       // 混合后缀防御剥离
         if (hashPos2 != std::string::npos) real.resize(hashPos2);
         if (bgPage < 0 || real.empty()) {
@@ -522,8 +607,21 @@ const char* makeEditProject(const char* sourcePath) {
                 return outU8;
             }
             pdfengine::statAddDiskCache(false);
+            // (#2983-R11) @M 目标档: 页等比光栅化到长边 M(等效 dpi = M/页pt×72),
+            // 矢量重光栅化放大保清晰; 与同 @M 的 #bs 渲染尺寸一致(宿主分层叠加
+            // 对齐)。无 @段 = kEditDpi 默认档(现行为)
+            double bgDpi = kEditDpi;
+            if (targetDim > 0) {
+                const double ptLong = pageLongSidePt(real, bgPage);
+                if (ptLong <= 0) {
+                    fprintf(stderr, "[pdf-bridge] #bg%d 页尺寸不可得, 拒绝@%d: %s\n",
+                            bgPage, targetDim, real.c_str());
+                    return {};
+                }
+                bgDpi = (double)targetDim / ptLong * 72.0;
+            }
             pdfvec::PageBg bg;
-            if (!pdfvec::renderPageBackgroundOnly(real, bgPage, kEditDpi, bg, removeAllText,
+            if (!pdfvec::renderPageBackgroundOnly(real, bgPage, bgDpi, bg, removeAllText,
                                                   rmMode ? &rmObjs : nullptr)) {
                 fprintf(stderr, "[pdf-bridge] 惰性背景渲染失败%s: %s p%d\n",
                         (removeAllText || rmMode) ? "(去文字)" : "", real.c_str(), bgPage);
@@ -553,19 +651,26 @@ const char* makeEditProject(const char* sourcePath) {
         return servePageFragment(real, atoi(token.c_str() + 2));
     }
 
-    // ---- #bs<N>:<keepCsv> — 分层stratum渲染(#2966) ----
+    // ---- #bs<N>:<keepCsv>[@<M>] — 分层stratum渲染(#2966; @M=#2983-R11) ----
     if (token.rfind("bs", 0) == 0) {
         auto hashPos2 = real.find("#p");
         if (hashPos2 != std::string::npos) real.resize(hashPos2);
-        int page = atoi(token.c_str() + 2);
-        size_t colon = token.find(':', 2);
+        // (#2983-R11) 剥 @M 段后按旧形态解析页号/keep 集(isSuffixToken 已校验)
+        std::string body;
+        int targetDim = 0;
+        if (!splitResTag(token, body, targetDim)) {
+            fprintf(stderr, "[pdf-bridge] #bs 拒绝(@段非法): token=%s\n", token.c_str());
+            return nullptr;
+        }
+        int page = atoi(body.c_str() + 2);
+        size_t colon = body.find(':', 2);
         std::vector<int> keep;
         if (colon != std::string::npos) {
             size_t q = colon + 1;
-            while (q < token.size()) {   // isSuffixToken 已校验纯数字项
-                size_t comma = token.find(',', q);
-                size_t end = (comma == std::string::npos) ? token.size() : comma;
-                if (end > q) keep.push_back(atoi(token.c_str() + q));
+            while (q < body.size()) {   // isSuffixToken 已校验纯数字项
+                size_t comma = body.find(',', q);
+                size_t end = (comma == std::string::npos) ? body.size() : comma;
+                if (end > q) keep.push_back(atoi(body.c_str() + q));
                 if (comma == std::string::npos) break;
                 q = comma + 1;
             }
@@ -575,16 +680,19 @@ const char* makeEditProject(const char* sourcePath) {
                     token.c_str());
             return nullptr;
         }
-        return serveStratum(real, page, keep);
+        return serveStratum(real, page, keep, targetDim);
     }
 
-    // ---- #thN[:maxDim] — 单页缩略图(#2960) ----
+    // ---- #thN[:maxDim] — 单页缩略图(#2960; 本身已带 maxDim, @段无意义被忽略) ----
     if (token.rfind("th", 0) == 0) {
         auto hashPos2 = real.find("#p");
         if (hashPos2 != std::string::npos) real.resize(hashPos2);
-        int page = atoi(token.c_str() + 2);
-        size_t colon = token.find(':', 2);
-        int maxDim = (colon != std::string::npos) ? atoi(token.c_str() + colon + 1) : 0;
+        std::string body;
+        int resIgnored = 0;
+        splitResTag(token, body, resIgnored);   // isSuffixToken 已保证合法
+        int page = atoi(body.c_str() + 2);
+        size_t colon = body.find(':', 2);
+        int maxDim = (colon != std::string::npos) ? atoi(body.c_str() + colon + 1) : 0;
         return serveThumbnail(real, page, maxDim);
     }
 
