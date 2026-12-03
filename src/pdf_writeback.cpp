@@ -467,11 +467,23 @@ static bool decodeLayerPixels(std::string& zipCache, const std::string& fccPath,
             return true;
         }
     }
-    if (ib.size() >= 24 && !memcmp(ib.data(), "\x89PNG", 4)) {
+    const bool isPng = ib.size() >= 24 && !memcmp(ib.data(), "\x89PNG", 4);
+    if (isPng) {
         // (#2966) 自写 PNG 解码提取为公共 pdffcc::decodePngRgba(单测共用,
         // 行为逐位不变: inflate 兼容 stored/fixed 单 final 块 + 每行 filter0)
-        return pdffcc::decodePngRgba(ib, rgba, w, h);
+        if (pdffcc::decodePngRgba(ib, rgba, w, h)) return true;
     }
+    // (#15332) 全部路径失败: 打条目名+首8字节hex签名+失败路径, 调用方
+    // "像素解码失败→原对象保留"可定位原因(webp/avif 条目遇宿主解码器
+    // 未注入 = pluginInit 未注册 host->decode_image_memory)
+    char sig[24] = {0};
+    for (int i = 0; i < 8 && i < (int)ib.size(); i++)
+        snprintf(sig + i * 2, 3, "%02x", (unsigned)(uint8_t)ib[i]);
+    fprintf(stderr, "[pdf-writeback] 层像素解码失败: 条目=%s 首8字节=%s (%s)\n",
+            entry.c_str(), sig,
+            isPng ? "PNG自解失败"
+                  : pdfvec::hostDecoder() ? "宿主解码器失败,非PNG"
+                                          : "宿主解码器未注入,非PNG");
     return false;
 }
 

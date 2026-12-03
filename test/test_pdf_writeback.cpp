@@ -4,12 +4,14 @@
 // annot 模式: 原内容保留 + 批注计数验证
 #define NOMINMAX   // fpdfview 头链引入 windows.h: 屏蔽 min/max 宏污染 std::max
 #include "../src/pdf_writeback.h"
+#include "../src/pdf_vec_internal.h"   // (#2944) setHostDecoder/HostDecodeFn 注入接口
 #include "../src/pdf_vector_extract.h"
 #include "../src/pdf_fcc_format.h"
 #include "../src/pdf_text_format.h"   // (#15332) 原生文本层 textboxes 构造
 #include "../3rd/pdfium/include/fpdf_edit.h"   // (#2947) 页对象类型计数(TEXT 保留断言)
 #include <cstdio>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -672,6 +674,181 @@ int main() {
                 FPDF_CloseDocument(d);
             }
         }
+    }
+
+    // ---- (#15332/#2944) webp/avif 风格像素条目: 宿主解码器注入路径 ----
+    // 单测无宿主 → pdfvec::setHostDecoder 注入假解码器(lambda, 非 PNG 字节
+    // 返回固定 RGBA 与尺寸) 模拟 host->decode_image_memory。断言: 原生新建
+    // 导出该页生成 IMAGE 对象且矩阵尺寸按解码器返回尺寸计算; hostDecoder
+    // 未注入(修复前现状) → 不产对象(现行为不变, 仅 stderr 多失败原因诊断)。
+    {
+        auto wfFcc = (tmp / "native_webp.fcc").string();
+        auto wfOut = (tmp / "native_webp.pdf").string();
+        // 画布 600x450 @150dpi → 页 288x216pt; 2 个原生像素层(先按 PNG 工程落盘,
+        // 再改写 zip 像素条目为 webp/avif 字节 + stack.xml src 换扩展名 = 与宿主
+        // 重存工程(data/layerN.webp|avif)同构)
+        FccProject npw;
+        npw.canvasW = 600;
+        npw.canvasH = 450;
+        npw.metadataJson.clear();   // 原生工程: 无 fcc_edit_source
+        auto addPixLayer = [&npw](const char* name, int x, int y) {
+            FccLayer l;
+            l.name = name;
+            l.type = "normal";
+            l.page = 0;
+            l.w = 64; l.h = 48;   // 落盘 PNG 占位尺寸(改写 webp/avif 后不再参与)
+            l.offX = x; l.offY = y;
+            l.rgba.assign((size_t)64 * 48 * 4, 0);
+            for (size_t i = 0; i < (size_t)64 * 48; i++) {
+                l.rgba[i * 4 + 1] = 200; l.rgba[i * 4 + 2] = 80;
+                l.rgba[i * 4 + 3] = 255;
+            }
+            npw.layers.push_back(std::move(l));
+        };
+        addPixLayer("P1 native3p", 100, 50);   // → webp 条目
+        addPixLayer("avif层", 300, 200);       // → avif 条目
+        CHECK(saveFccProject(wfFcc, npw), "webp: save project");
+        {
+            std::string zip;
+            FILE* f = fopen(wfFcc.c_str(), "rb");
+            if (f) { char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) zip.append(buf, n); fclose(f); }
+            CHECK(!zip.empty(), "webp: fcc bytes read");
+            std::vector<pdffcc::ZipEntry> entries;
+            CHECK(pdffcc::readZipStoreAll(zip, entries), "webp: zip entries parsed");
+            // 含 \x00 字节串: char 数组+显式长度构造(字面量→const char* 隐式
+            // 构造 std::string 会被 strlen 在首个 \x00 截断)
+            const char webpRaw[] =
+                "RIFF\x18\x00\x00\x00" "WEBPVP8 fake-webp-payload";
+            const std::string webpBytes(webpRaw, sizeof webpRaw - 1);
+            const char avifRaw[] =
+                "\x00\x00\x00\x1C" "ftypavif\x00\x00\x00\x00" "avifmif1fake-avif";
+            const std::string avifBytes(avifRaw, sizeof avifRaw - 1);
+            bool wDone = false, aDone = false;
+            for (auto& e : entries) {
+                if (e.name == "data/layer0.png") {
+                    e.name = "data/layer0.webp";
+                    e.data = webpBytes;
+                    e.crc = pdffcc::crc32Calc(e.data.data(), e.data.size());
+                    wDone = true;
+                } else if (e.name == "data/layer1.png") {
+                    e.name = "data/layer1.avif";
+                    e.data = avifBytes;
+                    e.crc = pdffcc::crc32Calc(e.data.data(), e.data.size());
+                    aDone = true;
+                } else if (e.name == "stack.xml") {
+                    size_t p;
+                    while ((p = e.data.find("data/layer0.png")) != std::string::npos)
+                        e.data.replace(p, 15, "data/layer0.webp");
+                    while ((p = e.data.find("data/layer1.png")) != std::string::npos)
+                        e.data.replace(p, 15, "data/layer1.avif");
+                    e.crc = pdffcc::crc32Calc(e.data.data(), e.data.size());
+                }
+            }
+            CHECK(wDone && aDone, "webp: pixel entries swapped");
+            std::string zip2 = pdffcc::buildZipStore(entries);
+            FILE* wf = fopen(wfFcc.c_str(), "wb");
+            CHECK(wf != nullptr, "webp: fcc rewrite open");
+            if (wf) { fwrite(zip2.data(), 1, zip2.size(), wf); fclose(wf); }
+        }
+        // 载入验证: src 指向 webp/avif 条目; 默认无宿主解码器
+        {
+            FccProjectIn pin;
+            CHECK(pdffcc::loadFccProjectCurves(wfFcc, pin), "webp: project reload");
+            CHECK(pin.layers.size() == 2, "webp: 2 layers loaded");
+            CHECK(pin.layers[0].src == "data/layer0.webp" &&
+                      pin.layers[1].src == "data/layer1.avif",
+                  "webp: src entries point to webp/avif");
+            CHECK(pin.layers[0].name == "P1 native3p" &&
+                      pin.layers[0].type == "normal" && pin.layers[0].page == 0,
+                  "webp: layer parsed (name/type/page)");
+            CHECK(!pdfvec::hostDecoder(), "webp: hostDecoder null by default");
+        }
+        // 1) hostDecoder 未注入(修复前现状): webp/avif 条目不可解 → 不产对象
+        WritebackStats wbW0;
+        std::string outW0;
+        CHECK(writebackFccToPdf(wfFcc, "objects", wfOut, &outW0, &wbW0),
+              "webp: writeback null-decoder ok");
+        CHECK(wbW0.pagesCreated == 1 && wbW0.objectsWritten == 0,
+              "webp null: page created, 0 objects");
+        {
+            FPDF_DOCUMENT d = FPDF_LoadDocument(wfOut.c_str(), nullptr);
+            CHECK(d && FPDF_GetPageCount(d) == 1, "webp null: 1 page");
+            if (d) {
+                FPDF_PAGE p = FPDF_LoadPage(d, 0);
+                int imgs = 0;
+                if (p) {
+                    for (int i = 0; i < FPDFPage_CountObjects(p); i++)
+                        if (FPDFPageObj_GetType(FPDFPage_GetObject(p, i)) ==
+                            FPDF_PAGEOBJ_IMAGE) imgs++;
+                    FPDF_ClosePage(p);
+                }
+                CHECK(imgs == 0, "webp null: no IMAGE object (现行为不变)");
+                FPDF_CloseDocument(d);
+            }
+        }
+        // 2) 注入假解码器: RIFF(webp)→80x60 / 其他非PNG(avif)→72x54 固定 RGBA
+        pdfvec::HostDecodeFn fakeDecoder = +[](const uint8_t* data, int size, int,
+                                                uint8_t** outBuf, int* outW, int* outH,
+                                                int* oW, int* oH) -> bool {
+            if (size >= 4 && !memcmp(data, "\x89PNG", 4)) return false;   // PNG 让位插件自解
+            static std::vector<uint8_t> sbuf;   // 静态持有(契约: 下次调用前有效)
+            const bool webp = size >= 4 && !memcmp(data, "RIFF", 4);
+            const int w = webp ? 80 : 72, h = webp ? 60 : 54;
+            sbuf.assign((size_t)w * h * 4, 0);
+            for (size_t i = 0; i < (size_t)w * h; i++) {
+                sbuf[i * 4 + 1] = 200; sbuf[i * 4 + 2] = 80; sbuf[i * 4 + 3] = 255;
+            }
+            *outBuf = sbuf.data();
+            *outW = w; *outH = h;
+            if (oW) *oW = w;
+            if (oH) *oH = h;
+            return true;
+        };
+        pdfvec::setHostDecoder(fakeDecoder);
+        WritebackStats wbW1;
+        std::string outW1;
+        CHECK(writebackFccToPdf(wfFcc, "objects", wfOut, &outW1, &wbW1),
+              "webp: writeback with decoder ok");
+        CHECK(wbW1.pagesCreated == 1 && wbW1.objectsWritten == 2,
+              "webp dec: 2 image objects written");
+        {
+            FPDF_DOCUMENT d = FPDF_LoadDocument(wfOut.c_str(), nullptr);
+            CHECK(d && FPDF_GetPageCount(d) == 1, "webp dec: 1 page");
+            if (d) {
+                FPDF_PAGE p = FPDF_LoadPage(d, 0);
+                int imgs = 0;
+                double a[2] = {0, 0}, dd[2] = {0, 0}, e[2] = {0, 0}, ff[2] = {0, 0};
+                if (p) {
+                    for (int i = 0; i < FPDFPage_CountObjects(p); i++) {
+                        FPDF_PAGEOBJECT o = FPDFPage_GetObject(p, i);
+                        if (!o || FPDFPageObj_GetType(o) != FPDF_PAGEOBJ_IMAGE) continue;
+                        FS_MATRIX m;
+                        if (!FPDFPageObj_GetMatrix(o, &m)) continue;
+                        if (imgs < 2) {
+                            a[imgs] = m.a; dd[imgs] = m.d;
+                            e[imgs] = m.e; ff[imgs] = m.f;
+                        }
+                        imgs++;
+                    }
+                    FPDF_ClosePage(p);
+                }
+                CHECK(imgs == 2, "webp dec: 2 IMAGE objects on page");
+                // 对象序=层序: [0]=webp层(解码80x60, off 100,50) → a=80*72/150=38.4,
+                // d=60*72/150=28.8, e=100*72/150=48, f=216-50*72/150-28.8=163.2
+                // [1]=avif层(解码72x54, off 300,200) → a=34.56, d=25.92, e=144,
+                // f=216-200*72/150-25.92=94.08 (矩阵尺寸来自解码器返回尺寸)
+                CHECK(std::abs(a[0] - 38.4) < 0.3, "webp img: width pt = 80*72/150");
+                CHECK(std::abs(dd[0] - 28.8) < 0.3, "webp img: height pt = 60*72/150");
+                CHECK(std::abs(e[0] - 48.0) < 0.3, "webp img: x pt = 100*72/150");
+                CHECK(std::abs(ff[0] - 163.2) < 0.3, "webp img: y pt = 216-50*72/150-28.8");
+                CHECK(std::abs(a[1] - 34.56) < 0.3, "avif img: width pt = 72*72/150");
+                CHECK(std::abs(dd[1] - 25.92) < 0.3, "avif img: height pt = 54*72/150");
+                CHECK(std::abs(e[1] - 144.0) < 0.3, "avif img: x pt = 300*72/150");
+                CHECK(std::abs(ff[1] - 94.08) < 0.3, "avif img: y pt = 216-200*72/150-25.92");
+                FPDF_CloseDocument(d);
+            }
+        }
+        pdfvec::setHostDecoder(nullptr);   // 复原(不污染后续测试)
     }
 
     // ---- (#15332) 原生空工程(无图层) → 1 页空画布; 无目标路径拒绝 ----

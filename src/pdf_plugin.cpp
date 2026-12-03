@@ -583,6 +583,12 @@ bool pluginInit(const FccHostApi *host) {
   if (!host || host->version < FCC_PLUGIN_API_VERSION_MIN)
     return false;
   s_fccHost = host;
+  // (#15332/#2944图像层) 宿主统一解码器注入: 写回侧 decodeLayerPixels 优先
+  // 宿主解 webp/avif/png(宿主重存工程后像素条目为 AVIF/WebP, 插件仅自解
+  // PNG)。契约(fcc_plugin_api.h v24): outBuf 宿主持有不可 free, 仅下次调用
+  // 前有效 → 调用侧立即拷贝(decodeLayerPixels 已 rgba.assign 全量拷贝)。
+  if (host->version >= 24 && host->decode_image_memory)
+    pdfvec::setHostDecoder(host->decode_image_memory);
   // (#2971) PDFium 初始化+worker 池启动统一归 pdfengine(FPDF_InitLibrary
   // 在 worker 启动前主线程完成; 解码/预载/翻页/提取/stratum 全部经 engine
   // 并行派发, 废除旧全局串行锁)
