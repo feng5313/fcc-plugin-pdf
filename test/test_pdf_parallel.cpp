@@ -13,6 +13,8 @@
 //      增量 0; 免重复渲染 #15120)
 //   5) 性能数字: 串行 vs 并行 8 层 stratum 总耗时(test.pdf P1 模拟宿主
 //      8 层 settle; 数字打印进 stdout 供 report 引用)
+//   6) (#2983-R6) stratum Clean doc 池复用 vs 旧 Destructive 逐请求全档解析:
+//      hash 逐层等价 + 耗时对照(test.pdf/test3.pdf, 150dpi 编辑口径)
 #include "../src/pdf_vector_extract.h"
 #include "../src/pdf_vec_internal.h"
 #include "../src/pdf_pdfium_engine.h"
@@ -240,8 +242,8 @@ static void testPerfSerialVsParallel(const std::string& pdf, int nObjs, double d
     }
     using clk = std::chrono::steady_clock;
     const auto c0 = pdfengine::statSnapshot();
-    // 冷轮(8 层 Destructive: bytes 首读 + 每层重解析 + 渲染 — 旧架构同路径
-    // 外加每层重新读盘; 旧版还持全局锁阻塞宿主解码线程)
+    // 首轮(8 层 stratum: bytes 首读 + 解析 1 次 + 逐层页级删渲; #2983-R6 起
+    // stratum=DocUse::Clean 池复用, 旧口径"每层重解析"见 T6 对照复现)
     auto t0 = clk::now();
     for (auto& t : tasks) { std::vector<uint8_t> rgba; runTask(pdf, t, rgba); }
     auto t1 = clk::now();
@@ -270,9 +272,9 @@ static void testPerfSerialVsParallel(const std::string& pdf, int nObjs, double d
     auto t5 = clk::now();
     const double msThumb8 = std::chrono::duration<double, std::milli>(t5 - t4).count();
     const auto c3 = pdfengine::statSnapshot();
-    printf("   8层stratum冷(读盘+每层解析+渲染): %.1f ms | 8层并发提交(队列): %.1f ms\n"
+    printf("   8层stratum(Clean池复用: 解析≤1+逐层页渲): %.1f ms | 8层并发提交(队列): %.1f ms\n"
            "   8缩略图(Clean池: 解析1+复用7): %.1f ms\n"
-           "   计数: 冷轮 fileReads=%llu docParses=%llu | 并发轮 fileReads+%llu "
+           "   计数: 首轮 fileReads=%llu docParses=%llu | 并发轮 fileReads+%llu "
            "docParses+%llu | 缩略图轮 docParses+%llu docReuse+%llu\n",
            msCold, msConcurrent, msThumb8,
            (unsigned long long)(c1.fileReads - c0.fileReads),
@@ -291,6 +293,109 @@ static void testPerfSerialVsParallel(const std::string& pdf, int nObjs, double d
     int nonEmpty = 0;
     for (int i = 0; i < 8; i++) if (hashes[i] != 0 && !out[i].empty()) nonEmpty++;
     CHECK(nonEmpty == 8, "并发提交 8 层全部渲染成功");
+}
+
+// ---------------- T6: (#2983-R6) stratum Clean 池复用 vs 旧 Destructive 逐请求解析 ----------------
+// 旧(#2971): renderPageStratum=DocUse::Destructive → 每请求重新 LoadMemDocument
+// (bytes 池命中免磁盘 IO, 全文档解析 CPU 每请求照付; N 层 = N 次全档解析)。
+// R6: 删对象不 GenerateContent(内存列表渲染, zorder T4/T5 实证逐像素一致且不污染
+// doc) → DocUse::Clean worker 池复用 = N 层共 ≤1 次全档解析。旧成本用逐请求
+// Destructive raw stratum(解析+页载入+删补集+GC+渲染)忠实复现对照(同 96/150dpi
+// keep 分段), hash 逐层一致 = 渲染等价性双证。
+static void testStratumReuseVsDestructive(const std::string& pdf, int nObjs, double dpi) {
+    printf("== T6 (#2983-R6) stratum Clean复用 vs 旧Destructive逐请求解析(%.0fdpi, %s) ==\n",
+           dpi, pdf.c_str());
+    std::vector<std::vector<int>> keeps;
+    const int per = std::max(1, nObjs / 8);
+    for (int i = 0; i < 8; i++) {
+        std::vector<int> k;
+        for (int j = i * per; j < (i + 1) * per && j < nObjs; j++) k.push_back(j);
+        keeps.push_back(k);
+    }
+    using clk = std::chrono::steady_clock;
+
+    // 新路径: renderPageStratum(Clean 池复用)
+    const auto c0 = pdfengine::statSnapshot();
+    auto t0 = clk::now();
+    uint64_t hNew = 0;
+    bool newOk = true;
+    for (auto& k : keeps) {
+        PageBg st;
+        if (!renderPageStratum(pdf, 0, k, 0, 0, dpi, st)) { newOk = false; break; }
+        hNew ^= hashRgba(st.rgba);
+    }
+    auto t1 = clk::now();
+    const double msNew = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const auto c1 = pdfengine::statSnapshot();
+
+    // 旧路径忠实复现: 逐请求 Destructive(LoadMemDocument 重解析 + 删补集 + GC + 渲染)
+    const auto c2 = pdfengine::statSnapshot();
+    auto t2 = clk::now();
+    uint64_t hOld = 0;
+    bool oldOk = true;
+    for (auto& k : keeps) {
+        std::vector<uint8_t> rgba = pdfengine::runWithDoc(
+            pdf, pdfengine::DocUse::Destructive, [&](FPDF_DOCUMENT doc) -> std::vector<uint8_t> {
+                FPDF_PAGE pg = FPDF_LoadPage(doc, 0);
+                if (!pg) return {};
+                const int n = FPDFPage_CountObjects(pg);
+                std::vector<char> keepHit(n, 0);
+                bool valid = true;
+                for (int idx : k) {
+                    if (idx < 0 || idx >= n) { valid = false; break; }
+                    keepHit[idx] = 1;
+                }
+                std::vector<uint8_t> out;
+                if (valid) {
+                    std::vector<FPDF_PAGEOBJECT> rm;
+                    for (int i = 0; i < n; i++)
+                        if (!keepHit[i]) { FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i); if (o) rm.push_back(o); }
+                    bool ok = true;
+                    for (FPDF_PAGEOBJECT o : rm)
+                        if (!FPDFPage_RemoveObject(pg, o)) { ok = false; break; }
+                    if (ok && FPDFPage_GenerateContent(pg)) {
+                        const double wPt = FPDF_GetPageWidth(pg), hPt = FPDF_GetPageHeight(pg);
+                        int cw = (int)(wPt * dpi / 72.0 + 0.5), ch = (int)(hPt * dpi / 72.0 + 0.5);
+                        if (cw < 1) cw = 1;
+                        if (ch < 1) ch = 1;
+                        FPDF_BITMAP bmp = FPDFBitmap_Create(cw, ch, 1);
+                        if (bmp) {
+                            FPDFBitmap_FillRect(bmp, 0, 0, cw, ch, 0x00000000);
+                            FPDF_RenderPageBitmap(bmp, pg, 0, 0, cw, ch, 0, 0);
+                            const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+                            const int stride = FPDFBitmap_GetStride(bmp);
+                            out.resize((size_t)cw * ch * 4);
+                            if (src)
+                                for (int y = 0; y < ch; y++)
+                                    for (int x = 0; x < cw; x++) {   // BGRA→RGBA(bitmapToRgba 同口径)
+                                        out[(size_t)y*cw*4 + (size_t)x*4 + 0] = src[(size_t)y*stride + (size_t)x*4 + 2];
+                                        out[(size_t)y*cw*4 + (size_t)x*4 + 1] = src[(size_t)y*stride + (size_t)x*4 + 1];
+                                        out[(size_t)y*cw*4 + (size_t)x*4 + 2] = src[(size_t)y*stride + (size_t)x*4 + 0];
+                                        out[(size_t)y*cw*4 + (size_t)x*4 + 3] = src[(size_t)y*stride + (size_t)x*4 + 3];
+                                    }
+                            FPDFBitmap_Destroy(bmp);
+                        }
+                    }
+                }
+                FPDF_ClosePage(pg);
+                return out;
+            });
+        if (rgba.empty() && !k.empty()) { oldOk = false; break; }
+        hOld ^= hashRgba(rgba);
+    }
+    auto t3 = clk::now();
+    const double msOld = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const auto c3 = pdfengine::statSnapshot();
+    printf("   新(Clean池复用): %.1f ms (docParses+%llu docReuse+%llu) | "
+           "旧(Destructive逐请求复现): %.1f ms (docParses+%llu) | 加速 %.2fx\n",
+           msNew, (unsigned long long)(c1.docParses - c0.docParses),
+           (unsigned long long)(c1.docReuse - c0.docReuse),
+           msOld, (unsigned long long)(c3.docParses - c2.docParses),
+           msNew > 0.01 ? msOld / msNew : 0.0);
+    CHECK(newOk && oldOk, "T6 两路径 8 层全部渲染成功");
+    CHECK(hNew == hOld, "T6 Clean复用 stratum hash == 旧Destructive逐请求(渲染等价)");
+    CHECK(c1.docParses - c0.docParses <= 1, "T6 8 层 stratum 全档解析 ≤1 次(Clean 池复用)");
+    CHECK(c3.docParses - c2.docParses >= 8, "T6 旧路径复现每请求全档解析(对照有效)");
 }
 
 // ---------------- 页对象数(keep 集上界) ----------------
@@ -354,6 +459,19 @@ int main() {
         testPerfSerialVsParallel(layeredPdf, n);
         // 编辑真实口径(bridge kEditDpi=150, 画布 1240x1754) 8 层 settle 数字
         testPerfSerialVsParallel(layeredPdf, n, 150.0);
+        // (#2983-R6) Clean 池复用 vs 旧 Destructive 逐请求解析(编辑口径耗时对照)
+        testStratumReuseVsDestructive(layeredPdf, n, 150.0);
+    }
+    // (#2983-R6) test3.pdf(#2983 报告页, 72 页大图 PDF — 全档解析成本真实量级)
+    {
+        const std::string t3Pdf = "../temp/test3.pdf";
+        if (std::filesystem::exists(t3Pdf, ec)) {
+            const int n3 = countPageObjects(t3Pdf, 0);
+            printf("test3.pdf P1 objs=%d\n", n3);
+            if (n3 > 0) testStratumReuseVsDestructive(t3Pdf, n3, 150.0);
+        } else {
+            printf("[SKIP] ../temp/test3.pdf 不存在(可选性能对照)\n");
+        }
     }
 
     pdfengine::statLog("final");

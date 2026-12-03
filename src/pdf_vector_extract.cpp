@@ -85,9 +85,19 @@ struct RemoveRec {
 
 // ------------------------------------------------ 子路径提取
 // BEZIERTO: PDFium 中立方贝塞尔=3 连续 BEZIERTO 段(cp1,cp2,ep), 每段一点
-void extractSubPaths(FPDF_PAGEOBJECT path, const Mat& total, std::vector<SubPath>& out) {
+// bb(#2983-R6): 可选出参 {x0,y0,x1,y1}(页面 pt, y↑) = 路径墨迹包络 — 锚点+
+// 贝塞尔控制点(曲线 ⊆ 四点凸包)并集; 调用方再叠加描边半宽=ink bbox。
+void extractSubPaths(FPDF_PAGEOBJECT path, const Mat& total, std::vector<SubPath>& out,
+                     double* bb) {
     int segCount = FPDFPath_CountSegments(path);
     if (segCount <= 0) return;
+    auto bbAdd = [&](double x, double y) {
+        if (!bb) return;
+        if (x < bb[0]) bb[0] = x;
+        if (y < bb[1]) bb[1] = y;
+        if (x > bb[2]) bb[2] = x;
+        if (y > bb[3]) bb[3] = y;
+    };
     SubPath cur;
     bool hasCur = false;
     double curX = 0, curY = 0;      // 当前点(页面空间)
@@ -110,6 +120,7 @@ void extractSubPaths(FPDF_PAGEOBJECT path, const Mat& total, std::vector<SubPath
             cur.closed = closeFlag;
             hasCur = true;
             curX = px; curY = py;
+            bbAdd(px, py);
             i++;
         } else if (type == FPDF_SEGMENT_LINETO) {
             if (!hasCur) {  // 容错: 无 MOVETO 前的 LINETO 自起子路径
@@ -121,6 +132,7 @@ void extractSubPaths(FPDF_PAGEOBJECT path, const Mat& total, std::vector<SubPath
             }
             if (closeFlag) cur.closed = true;
             curX = px; curY = py;
+            bbAdd(px, py);
             i++;
         } else if (type == FPDF_SEGMENT_BEZIERTO) {
             // 收集 3 连 BEZIERTO: cp1(cp 已读), cp2, ep
@@ -142,6 +154,7 @@ void extractSubPaths(FPDF_PAGEOBJECT path, const Mat& total, std::vector<SubPath
                 if (!hasCur) { cur = SubPath(); hasCur = true; }
                 cur.xs.push_back(px); cur.ys.push_back(py);
                 curX = px; curY = py;
+                bbAdd(px, py);
                 i++;
                 continue;
             }
@@ -155,6 +168,12 @@ void extractSubPaths(FPDF_PAGEOBJECT path, const Mat& total, std::vector<SubPath
                 hasCur = true;
                 curX = px; curY = py;  // 近似
             }
+            // (#2983-R6) 包络: 起点+两控制点+终点(曲线⊆凸包; 零 MOVETO 时
+            // curX/curY=(0,0) = PDF 规范默认当前点)
+            bbAdd(curX, curY);
+            bbAdd(cp1x, cp1y);
+            bbAdd(cp2x, cp2y);
+            bbAdd(epx, epy);
             // 立方贝塞尔采样: t=k/8, k=1..7 + 端点(t=1)
             for (int k = 1; k <= 8; k++) {
                 double t = (double)k / 8.0;
@@ -336,6 +355,8 @@ bool extractImageObj(FPDF_DOCUMENT doc, FPDF_PAGE page, FPDF_PAGEOBJECT obj,
         minY = std::min(minY, y); maxY = std::max(maxY, y);
     }
     const double pxPerPt = dpi / 72.0;
+    out.bbPt[0] = minX; out.bbPt[1] = minY;   // (#2983-R6) pt 墨迹 bbox
+    out.bbPt[2] = maxX; out.bbPt[3] = maxY;
     out.bboxX = minX * pxPerPt;
     out.bboxY = ch - maxY * pxPerPt;          // pt(y↑左下) → 画布像素(y↓左上)
     out.dispW = (maxX - minX) * pxPerPt;
@@ -382,9 +403,25 @@ FS_MATRIX imageMatrixFromPlacement(const PageImage& base, double offX, double of
     return r;
 }
 
-// 提取单个顶层对象的全部曲线(保对象序; FORM 递归含矩阵链), 追加到 out
+// 提取单个顶层对象的全部曲线(保对象序; FORM 递归含矩阵链), 追加到 out。
+// objBb(#2983-R6): 可选出参 {x0,y0,x1,y1}(页面 pt, y↑) = 该对象 ink 包络 =
+// 全部子路径锚点+贝塞尔控制点包络 ± 描边半宽(stroke 墨迹外扩); 空对象不写。
 void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
-                      std::vector<pdffcc::FccCurve>& out, ExtractStats* st) {
+                      std::vector<pdffcc::FccCurve>& out, ExtractStats* st,
+                      double* objBb) {
+    auto unionBb = [&](const double* src) {
+        if (!objBb) return;
+        if (src[2] < src[0] || src[3] < src[1]) return;   // 空(无点)
+        if (objBb[2] < objBb[0] || objBb[3] < objBb[1]) {
+            objBb[0] = src[0]; objBb[1] = src[1];
+            objBb[2] = src[2]; objBb[3] = src[3];
+        } else {
+            if (src[0] < objBb[0]) objBb[0] = src[0];
+            if (src[1] < objBb[1]) objBb[1] = src[1];
+            if (src[2] > objBb[2]) objBb[2] = src[2];
+            if (src[3] > objBb[3]) objBb[3] = src[3];
+        }
+    };
     std::function<void(FPDF_PAGEOBJECT, const Mat&)> walk =
         [&](FPDF_PAGEOBJECT o, const Mat& parent) {
             int type = FPDFPageObj_GetType(o);
@@ -417,7 +454,20 @@ void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
             bool doFill = modeFill && stInfo.hasFill;
             bool doStroke = stInfo.stroked && stInfo.hasStroke && stInfo.strokeWidthPt > 0.f;
             std::vector<SubPath> subs;
-            extractSubPaths(o, total, subs);
+            // (#2983-R6) ±1e18 初始化(空判定 x1<x0; 用 0 初值会残留原点虚扩包络)
+            double pathBb[4] = {1e18, 1e18, -1e18, -1e18};
+            extractSubPaths(o, total, subs, pathBb);
+            if (pathBb[2] >= pathBb[0] && pathBb[3] >= pathBb[1]) {
+                // ink 包络: 路径包络 ± 描边半宽(stroke 外扩墨迹)
+                if (doStroke) {
+                    const double hw = stInfo.strokeWidthPt * 0.5;
+                    pathBb[0] -= hw; pathBb[1] -= hw;
+                    pathBb[2] += hw; pathBb[3] += hw;
+                }
+            } else {   // 无点: 归一为空标记
+                pathBb[0] = 0; pathBb[1] = 0; pathBb[2] = -1; pathBb[3] = -1;
+            }
+            unionBb(pathBb);
             for (const auto& sp : subs) {
                 if (sp.xs.size() < 2) continue;
                 if (sp.xs.size() < 3 && sp.closed) continue;  // 闭合需>=3
@@ -448,6 +498,7 @@ void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
                 }
             }
         };
+    if (objBb) { objBb[0] = 0; objBb[1] = 0; objBb[2] = -1; objBb[3] = -1; }
     walk(obj, Mat());
 }
 
@@ -533,14 +584,19 @@ bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
 // (#2966 分层stratum渲染): keep=保留顶层对象序集合, 删其余全部对象 → 透明底
 // BGRA 渲染。见 pdf_vec_internal.h 接口注释(协议语义/画布口径/失败条件)。
 // keep 空集=删全部对象 → 全透明 PNG(合法; 宿主"该层无未偏离对象"语义)。
-// (#2971) engine: Destructive(删对象+GenerateContent 改 doc 页字典, 用后即弃;
-// bytes 池常驻 → 重渲染只付解析 CPU 不付磁盘 IO)。
+// (#2983-R6) 提速: 删除仅改页对象内存列表(**不 GenerateContent**, zorder 单测
+// T4 实证: PDFium 渲染走内存列表, 无 GC 与有 GC 逐像素一致) + FPDF_ClosePage
+// 即弃内存态(T5 实证: 重 LoadPage 恢复完整对象集, SaveAsCopy 不持久化) →
+// doc 页字典/内容流零修改 → DocUse::Clean: engine 常驻 doc 池复用, 免每请求
+// 全档解析(#bs 逐请求原为 Destructive=每次 LoadMemDocument; bytes 池常驻只免
+// 磁盘 IO, 解析 CPU 仍在 — N 层 strata N 次全档解析 → 现解析 1 次 + N 次页级
+// 载入/删渲)。写回侧自持 Destructive 路径不受影响。
 bool renderPageStratum(const std::string& pdfPath, int pageIndex,
                        const std::vector<int>& keepObjs, int canvasW, int canvasH,
                        double dpi, PageBg& out) {
     pdfengine::statAddStratum();
     out = PageBg();
-    return pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Destructive,
+    return pdfengine::runWithDoc(pdfPath, pdfengine::DocUse::Clean,
         [&](FPDF_DOCUMENT doc) {
     FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
     pdfengine::statAddPageLoad();
@@ -568,7 +624,9 @@ bool renderPageStratum(const std::string& pdfPath, int pageIndex,
         }
         if (!keepValid) break;
         // 删除补集(先收集再删: 边删边取会因列表左移跳过对象)。任一删除失败 →
-        // 残留对象污染层纯度("只含 keep 对象"保证失效) → 整体失败
+        // 残留对象污染层纯度("只含 keep 对象"保证失效) → 整体失败。
+        // (#2983-R6) 删除仅内存态: 不 GenerateContent(渲染走内存对象列表,
+        // zorder T4 实证逐像素一致), ClosePage 即弃 → doc 保持 Clean 可池复用
         std::vector<FPDF_PAGEOBJECT> toRemove;
         for (int i = 0; i < n; i++) {
             if (keepHit[i]) continue;
@@ -583,7 +641,6 @@ bool renderPageStratum(const std::string& pdfPath, int pageIndex,
                     pageIndex, toRemove.size(), n);
             break;
         }
-        if (!FPDFPage_GenerateContent(page)) break;
         FPDF_BITMAP bmp = FPDFBitmap_Create(cw, ch, 1);   // BGRA(带alpha)
         if (!bmp) break;
         // 透明底: FillRect 全 0(未覆盖处 alpha=0; Create 缓冲不初始化, 必须显式
@@ -617,6 +674,7 @@ struct PageExtract {
         int objIdx = 0;                        // 顶层对象序(层锚 fcc_objidx / stratum #bs)
         uint64_t hash = 0;                     // 该对象曲线量化 hash(写回配对, objSigs 逐项)
         std::vector<pdffcc::FccCurve> curves;  // 该对象全部曲线(PATH 段/FORM 递归)
+        double bb[4] = {0, 0, -1, -1};         // (#2983-R6) ink bbox {x0,y0,x1,y1}(pt y↑; x1<x0=无墨)
     };
     std::vector<VecObj> vecObjs;               // objIndex 升序
     std::vector<PageImage> images;             // objIndex 升序(#2944图像层)
@@ -677,7 +735,7 @@ bool extractPageFromDoc(FPDF_DOCUMENT doc, int pageIndex, const ExtractOptions& 
             if (!objExtractable(obj)) { seenOther = true; pe.stats.ignoredObjects++; continue; }
             PageExtract::VecObj vo;
             vo.objIdx = i;
-            extractObjCurves(obj, wPt, hPt, opt.dpi, vo.curves, &pe.stats);
+            extractObjCurves(obj, wPt, hPt, opt.dpi, vo.curves, &pe.stats, vo.bb);
             vo.hash = pdffcc::fccCurvesQuantHash(vo.curves);   // 写回逐对象配对锚
             pe.vecObjs.push_back(std::move(vo));
         }
@@ -746,9 +804,15 @@ bool extractPageFromDoc(FPDF_DOCUMENT doc, int pageIndex, const ExtractOptions& 
 //                    (写回按段切出各对象曲线子集配 hash, 未改对象原地保留);
 //   连续 TEXT 段   → 一个 text 层: textboxes=各对象 run 汇总(run 溯源 srcRuns.
 //                    objIndex 逐 run 保留), fcc_objidx=组内全部对象序 csv;
-//   被 IMAGE/异类打断另起一组 → 层栈顺序=组首 objIdx 升序=PDF z 序(严禁跨异类
-//   合并穿插), 组内对象相对 z 由 PDFium stratum(#bs keep=组全部对象)与曲线拼接
-//   序保序; 中间夹的不可成层对象不产层(留残底, 与逐对象版 #2967 同口径)。
+//   被 IMAGE/异类打断另起一组 → 组间顺序=组首 objIdx 升序, 组内对象相对 z 由
+//   PDFium stratum(#bs keep=组全部对象)与曲线拼接序保序; 中间夹的不可成层对象
+//   不产层(留残底, 与逐对象版 #2967 同口径)。
+// (#2983-R6) 不相交重排合并 pass(下方实现): 连续分段之后再加一趟跨夹层并组 —
+// 同类型(CURVE/TEXT)项与"最后一个同类型组"之间夹的全部异类组对象 ink bbox
+// (pt+~2pt 安全边距; ink bbox=曲线锚点+贝塞尔控制点包络±描边半宽/run 字符盒
+// 并集/图像矩阵四角)与被拉项及前组全部对象均无交时, 把该项上拉并入(仅交换
+// 不相交集合的块序; 同类型相对 z 序保持) → 更多图层自动合并(如 V-T-V → V组+T组,
+// 层数/strata 请求数下降), 合成逐像素等价(zorder+extract 单测 hash 实证)。
 // 名 "P{n} 矢量|文本|图像<i>"(i=objIndex+1; 段多对象带范围 "<first+1>-<last+1>")。
 // (#2944图像层) 图像层 = 原生位图(w/h) + 该页画布 px 摆放(offX/offY/scale)+
 // 自有标记(基线 hash/bbox/原矩阵); 混合尺寸页的摆放由调用方换算到工程画布基准。
@@ -804,30 +868,128 @@ void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx,
             }
         }
     }
+    // ---- (#2983-R6) 不相交重排合并 pass: 逐项 ink bbox(pt, y↑) ----
+    // CURVE=对象曲线包络(vecObj.bb, 已含描边半宽); TEXT=该对象全部 run 字符盒
+    // 并集(l/r/b/t); IMAGE=矩阵四角(bbPt)。无墨(x1<=x0 且 y1<=y0)=恒不相交
+    // (零像素层可自由跨序)。TEXT 项游标按 objIndex 升序单调推进(与产层 ri 独立)。
+    struct ItemBox { double x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool valid = false; };
+    std::vector<ItemBox> boxes(seq.size());
+    {
+        size_t bi = 0;   // textRuns 游标(seq 序=objIndex 升序)
+        for (size_t k = 0; k < seq.size(); k++) {
+            const SeqItem& it = seq[k];
+            ItemBox b;
+            const double* src = nullptr;
+            if (it.kind == 0) src = pe.vecObjs[it.src].bb;
+            else if (it.kind == 1) src = pe.images[it.src].bbPt;
+            if (src) {
+                if (src[2] > src[0] || src[3] > src[1]) {
+                    b.x0 = src[0]; b.y0 = src[1]; b.x1 = src[2]; b.y1 = src[3];
+                    b.valid = true;
+                }
+            } else {   // TEXT: 该对象全部 run 字符盒并集
+                while (bi < pe.textRuns.size() && pe.textRuns[bi].objIndex < it.objIdx) bi++;
+                bool first = true;
+                while (bi < pe.textRuns.size() && pe.textRuns[bi].objIndex == it.objIdx) {
+                    const pdftxt::ExtractedRun& r = pe.textRuns[bi++];
+                    if (r.r <= r.l && r.t <= r.b) continue;   // 无字符 run
+                    if (first) { b.x0 = r.l; b.y0 = r.b; b.x1 = r.r; b.y1 = r.t; first = false; }
+                    else {
+                        if (r.l < b.x0) b.x0 = r.l;
+                        if (r.b < b.y0) b.y0 = r.b;
+                        if (r.r > b.x1) b.x1 = r.r;
+                        if (r.t > b.y1) b.y1 = r.t;
+                    }
+                }
+                b.valid = !first;
+            }
+            boxes[k] = b;
+        }
+    }
+    // ---- (#2983-R6) 不相交重排合并 pass: 贪心组序列(底→顶产层序) ----
+    // 同类型(CURVE/TEXT)项跨异类夹层上拉并组: 仅当**全部夹层组的每个对象**与
+    // "被拉项"及"前同类型组的每个对象"bbox 均无交(含 ~2pt 安全边距)才允许 —
+    // 倒置对=夹层对象×被拉项, 墨迹无交 ⇒ 交换不相交集合的块序合成逐像素等价;
+    // "与前组每对象无交"为风主规格的保守加固(非最小必要: 夹层须游离于前后同
+    // 类型层全部对象墨迹之外; 按对象而非并集 hull 判定, 否则 V-T-V 三明治的
+    // hull 恒含夹层 → 完全无法合并)。IMAGE 逐对象单组(不合并, 可被跨)。组项序
+    // =同类型项原始相对次序(z 序保持=合并 stratum/曲线拼接/run 汇总序不变);
+    // 同类型组集=该类型子序列的连续区间划分(项只并"最后一个同类型组")⇒
+    // textRuns 游标单调成立。无墨对象(空曲线/无字符)恒可跨(零像素)。
+    struct Grp {
+        int kind = 0;
+        std::vector<int> items;                 // seq 下标(项序=objIndex 升序)
+        ItemBox box;                            // 组 ink bbox 并集(诊断/概览用)
+    };
+    std::vector<Grp> grps;
+    {
+        constexpr double kMergeMarginPt = 2.0;  // (#2983-R6) 安全边距 ~2pt
+        auto inter = [](const ItemBox& a, const ItemBox& b, double m) {
+            if (!a.valid || !b.valid) return false;   // 无墨=恒不相交
+            return a.x0 - m < b.x1 && b.x0 - m < a.x1 &&
+                   a.y0 - m < b.y1 && b.y0 - m < a.y1;
+        };
+        for (size_t k = 0; k < seq.size(); k++) {
+            const SeqItem& it = seq[k];
+            const ItemBox& bx = boxes[k];
+            if (it.kind != 1) {   // CURVE/TEXT: 尝试并入最后一个同类型组
+                int g = -1;
+                for (int j = (int)grps.size() - 1; j >= 0; j--)
+                    if (grps[j].kind == it.kind) { g = j; break; }
+                if (g >= 0) {
+                    bool ok = true;
+                    const Grp& mg = grps[g];
+                    for (size_t j = (size_t)g + 1; j < grps.size() && ok; j++) {
+                        for (int mi : grps[j].items) {
+                            const ItemBox& mb = boxes[mi];
+                            if (inter(mb, bx, kMergeMarginPt)) { ok = false; break; }
+                            for (int gi : mg.items)
+                                if (inter(mb, boxes[gi], kMergeMarginPt)) { ok = false; break; }
+                            if (!ok) break;
+                        }
+                    }
+                    if (ok) {   // 上拉并入(夹层组保持相对序, 落合并组之后)
+                        grps[g].items.push_back((int)k);
+                        if (bx.valid) {
+                            if (!grps[g].box.valid) grps[g].box = bx;
+                            else {
+                                if (bx.x0 < grps[g].box.x0) grps[g].box.x0 = bx.x0;
+                                if (bx.y0 < grps[g].box.y0) grps[g].box.y0 = bx.y0;
+                                if (bx.x1 > grps[g].box.x1) grps[g].box.x1 = bx.x1;
+                                if (bx.y1 > grps[g].box.y1) grps[g].box.y1 = bx.y1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            Grp ng;
+            ng.kind = it.kind;
+            ng.items.push_back((int)k);
+            ng.box = bx;
+            grps.push_back(std::move(ng));
+        }
+    }
     // 段名序号: 单对象 "<objIdx+1>"; 段多对象 "<first+1>-<last+1>"(范围含不可成层对象)
     auto rangeNo = [](int first, int last) -> std::string {
         return first == last ? std::to_string(first + 1)
                              : std::to_string(first + 1) + "-" + std::to_string(last + 1);
     };
-    size_t ri = 0;   // textRuns 消费游标(段序=TEXT 项序=objIndex 升序)
-    size_t i = 0;
-    while (i < seq.size()) {
-        const int kind = seq[i].kind;
-        if (kind == 1) {   // IMAGE: 逐对象一层(#2944 像素层, 不参与合并)
-            proj.layers.push_back(makeImageLayer(pe.images[seq[i].src]));
-            i++;
+    size_t ri = 0;   // textRuns 消费游标(组序=组内项序=objIndex 升序)
+    for (const Grp& g : grps) {
+        if (g.kind == 1) {   // IMAGE: 逐对象一层(#2944 像素层, 不参与合并)
+            proj.layers.push_back(makeImageLayer(pe.images[seq[g.items[0]].src]));
             continue;
         }
-        size_t j = i;   // 连续同 kind 段 [i, j)
-        while (j < seq.size() && seq[j].kind == kind) j++;
-        if (kind == 0) {   // CURVE 段 → 一个合并 curve 层
+        if (g.kind == 0) {   // CURVE 组 → 一个合并 curve 层
             pdffcc::FccLayer l;
-            l.name = pfx + "矢量" + rangeNo(seq[i].objIdx, seq[j - 1].objIdx);
+            l.name = pfx + "矢量" + rangeNo(seq[g.items.front()].objIdx,
+                                             seq[g.items.back()].objIdx);
             l.type = "curve";
             l.page = pageIdx;
             l.vectorMode = true;
             std::string segs;
-            for (size_t k = i; k < j; k++) {
+            for (int k : g.items) {
                 const PageExtract::VecObj& v = pe.vecObjs[seq[k].src];
                 l.curves.insert(l.curves.end(), v.curves.begin(), v.curves.end());
                 l.objIdx.push_back(v.objIdx);
@@ -836,15 +998,16 @@ void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx,
             }
             l.objSegs = std::move(segs);   // (#2968) 写回逐对象分段配对依据
             proj.layers.push_back(std::move(l));
-        } else {           // TEXT 段 → 一个合并文本层(各对象 run 汇总)
+        } else {           // TEXT 组 → 一个合并文本层(各对象 run 汇总)
             std::vector<pdftxt::ExtractedRun> segRuns;
             pdffcc::FccLayer tl;
-            tl.name = pfx + "文本" + rangeNo(seq[i].objIdx, seq[j - 1].objIdx);
+            tl.name = pfx + "文本" + rangeNo(seq[g.items.front()].objIdx,
+                                              seq[g.items.back()].objIdx);
             tl.type = "text";
             tl.page = pageIdx;
             tl.w = pe.cw;
             tl.h = pe.ch;
-            for (size_t k = i; k < j; k++) {
+            for (int k : g.items) {
                 const int objIdx = seq[k].objIdx;
                 while (ri < pe.textRuns.size() && pe.textRuns[ri].objIndex == objIdx)
                     segRuns.push_back(pe.textRuns[ri++]);
@@ -859,7 +1022,6 @@ void appendPageLayers(pdffcc::FccProject& proj, PageExtract& pe, int pageIdx,
                 proj.layers.push_back(std::move(tl));
             }
         }
-        i = j;
     }
 }
 

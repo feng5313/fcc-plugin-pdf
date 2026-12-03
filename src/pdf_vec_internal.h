@@ -19,6 +19,7 @@ bool objIsImage(FPDF_PAGEOBJECT obj);
 // (#2944图像层) 页内图像对象提取产物: native 位图 RGBA + 页面摆放几何
 // (bbox 画布像素, y↓; 原矩阵 pt 空间备无损重嵌) + 基线 hash(像素⊕矩阵量化)。
 // (#2968) IMAGE 逐对象一层(不参与连续同类合并); under 仅剩诊断位(不参与层序)。
+// (#2983-R6) bbPt={x0,y0,x1,y1}(页面 pt, y↑)=矩阵四角 bbox(重排合并墨迹判定)。
 struct PageImage {
     std::vector<uint8_t> rgba;             // native bitmap RGBA
     int w = 0, h = 0;                      // native 像素尺寸
@@ -29,6 +30,7 @@ struct PageImage {
     bool under = false;                    // 诊断位(不参与层序)
     int objIdx = 0;                        // 页内原对象序(基线比对/层锚)
     uint64_t hash = 0;                     // 像素+矩阵量化联合 hash
+    double bbPt[4] = {0, 0, -1, -1};       // (#2983-R6) pt 墨迹 bbox(x1<x0=空)
 };
 
 // doc/page 已载入 → 提取一个 IMAGE 对象(私有 doc, 不触碰磁盘)。失败 false。
@@ -50,9 +52,11 @@ HostDecodeFn hostDecoder();
 FS_MATRIX imageMatrixFromPlacement(const PageImage& base, double offX, double offY,
                                    double sxScale, double syScale, double pxPerPt);
 
-// 提取单个顶层对象的全部曲线(保对象序; FORM 递归含矩阵链), 追加到 out
+// 提取单个顶层对象的全部曲线(保对象序; FORM 递归含矩阵链), 追加到 out。
+// objBb(#2983-R6): 可选出参 {x0,y0,x1,y1}(页面 pt, y↑)=对象 ink 包络(空=x1<x0)。
 void extractObjCurves(FPDF_PAGEOBJECT obj, double wPt, double hPt, double dpi,
-                      std::vector<pdffcc::FccCurve>& out, ExtractStats* st);
+                      std::vector<pdffcc::FccCurve>& out, ExtractStats* st,
+                      double* objBb = nullptr);
 
 // (#2944/#2952) 惰性背景渲染: 私有 doc 载入(不触碰磁盘文件)。
 // rmObjs=nullptr && removeAllText=false → 完整整页渲染(不删对象, 与看图 decode
@@ -71,11 +75,13 @@ bool renderPageBackgroundOnly(const std::string& pdfPath, int pageIndex,
 // (#2966 分层stratum渲染): 私有 doc 载入(不触碰磁盘)。keepObjs=保留的顶层对象
 // 序集合(与提取侧 objIndex/#bgrm rmObjs 同源, 同一私有 doc 载入次序; #2968 合并层
 // 传组内全部对象序 csv = 一次渲染一张纹理); 删除其余**全部**顶层对象(任意类型) →
-// FPDFPage_GenerateContent → 透明底 BGRA 渲染(未覆盖像素 alpha=0; 宿主把各层
-// stratum 按层序叠加 = 与看图一致的分层像素)。
+// 透明底 BGRA 渲染(未覆盖像素 alpha=0; 宿主把各层 stratum 按层序叠加 = 与看图一致
+// 的分层像素)。(#2983-R6) 删除仅页对象内存列表(**不 GenerateContent** — PDFium
+// 渲染走内存列表, zorder T4/T5 实证与 GC 路径逐像素一致且 doc 不受污染), engine
+// DocUse::Clean 常驻 doc 池复用 = N 层 strata 免 N 次全档解析。
 // 画布: canvasW/H>0 → 指定画布(RenderPageBitmap 拉伸铺满, 与曲线归一化坐标/
 // scaleImagePlacementToCanvas 摆放换算同口径); <=0 → 该页自身画布(kEditDpi)。
-// keepObjs 任一序号越界[0, 对象数) / 删除或内容重建失败 → false(不产半成品层);
+// keepObjs 任一序号越界[0, 对象数) / 任一删除失败 → false(不产半成品层);
 // keepObjs 空 = 删全部对象 → 全透明 PNG(合法, #2955 宿主"该层无未偏离对象")。
 // 渲染不带 FPDF_ANNOT: 注解非内容流顶层对象(#bg/#bgrm 残底含注解承载;
 // stratum 层叠加注解会重影)。

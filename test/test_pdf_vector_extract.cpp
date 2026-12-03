@@ -31,31 +31,133 @@ static bool hasAnchor(const std::vector<FccCurve>& cs, double x, double y, doubl
     return false;
 }
 
-// (#2968 z序断言) 带锚层(分段合并): 组内 objIdx 严格升序(段覆盖对象序), 层间
-// 首值严格升序(= 组首 objIndex 升序 = PDF z 序, 严禁跨异类合并穿插)
+// (#2968/#2983-R6 z序断言) 带锚层: 组内 objIdx 严格升序; **同类型**(curve/text)
+// 跨层 objIdx 全局升序(重排并组只跨异类夹层, 同类型相对次序恒保持=连续区间),
+// IMAGE 逐对象同理。跨类型层的 objIdx 区间允许穿插(R6 不相交重排语义)。
 static bool stackOrderedByObjIdx(const std::vector<FccLayer>& layers, int page) {
-    int prev = -1;
+    int prevC = -1, prevT = -1, prevI = -1;
     for (const auto& l : layers) {
         if (page >= 0 && l.page != page) continue;
         if (l.objIdx.empty()) continue;
         for (size_t i = 1; i < l.objIdx.size(); i++)
             if (l.objIdx[i] <= l.objIdx[i - 1]) return false;
-        if (l.objIdx[0] <= prev) return false;
-        prev = l.objIdx.back();
+        int* prev = nullptr;
+        if (l.type == "curve") prev = &prevC;
+        else if (l.type == "text") prev = &prevT;
+        else if (l.image) prev = &prevI;
+        else continue;   // 背景层不参与 z 序断言
+        if (l.objIdx[0] <= *prev) return false;
+        *prev = l.objIdx.back();
     }
     return true;
 }
 static bool stackOrderedByObjIdx(const std::vector<FccLayerIn>& layers, int page) {
-    int prev = -1;
+    int prevC = -1, prevT = -1, prevI = -1;
     for (const auto& l : layers) {
         if (page >= 0 && l.page != page) continue;
         if (l.objIdx.empty()) continue;
         for (size_t i = 1; i < l.objIdx.size(); i++)
             if (l.objIdx[i] <= l.objIdx[i - 1]) return false;
-        if (l.objIdx[0] <= prev) return false;
-        prev = l.objIdx.back();
+        int* prev = nullptr;
+        if (l.type == "curve") prev = &prevC;
+        else if (l.type == "text") prev = &prevT;
+        else if (l.image) prev = &prevI;
+        else continue;
+        if (l.objIdx[0] <= *prev) return false;
+        *prev = l.objIdx.back();
     }
     return true;
+}
+
+// ---- (#2983-R6) 整页合成逐像素 hash(重排前后视觉等价口径) ----
+static uint64_t hashRgba(const std::vector<uint8_t>& v) {
+    uint64_t h = 14695986419422450485ULL;
+    for (size_t i = 0; i < v.size(); i++) { h ^= v[i]; h *= 1099511628211ULL; }
+    return h;
+}
+// straight-alpha "over" 逐像素叠加(8bit, 与宿主合成同数学)
+static void alphaOver(std::vector<uint8_t>& dst, const std::vector<uint8_t>& src) {
+    size_t n = std::min(dst.size(), src.size());
+    for (size_t i = 0; i < n; i += 4) {
+        const unsigned sa = src[i + 3];
+        if (sa == 0) continue;
+        if (sa == 255) { dst[i] = src[i]; dst[i+1] = src[i+1]; dst[i+2] = src[i+2]; dst[i+3] = 255; continue; }
+        const unsigned inv = 255 - sa;
+        dst[i]   = (uint8_t)((src[i]   * sa + dst[i]   * inv + 127) / 255);
+        dst[i+1] = (uint8_t)((src[i+1] * sa + dst[i+1] * inv + 127) / 255);
+        dst[i+2] = (uint8_t)((src[i+2] * sa + dst[i+2] * inv + 127) / 255);
+        dst[i+3] = (uint8_t)(sa + dst[i+3] * inv / 255);
+    }
+}
+// 逐对象 stratum 按给定顺序叠加到残底(删全部顶层对象口径): order=可成层对象序
+static bool compositeByOrder(const std::string& pdf, int page, int nTop, double dpi,
+                             const std::vector<int>& order, std::vector<uint8_t>& out) {
+    std::vector<int> all;
+    for (int i = 0; i < nTop; i++) all.push_back(i);
+    PageBg bg;
+    if (!renderPageBackgroundOnly(pdf, page, dpi, bg, false, &all)) return false;
+    out = bg.rgba;
+    for (int obj : order) {
+        PageBg st;
+        std::vector<int> keep{obj};
+        if (!renderPageStratum(pdf, page, keep, bg.w, bg.h, dpi, st)) return false;
+        alphaOver(out, st.rgba);
+    }
+    return true;
+}
+// 重排前后逐像素一致验证: 旧序=objIndex 升序(#2968 分组的有效叠放序), 新序=层栈
+// flatten(组序+组内 objIdx 序)。二者为同一对象集排列, 倒置对仅"异类不相交"
+// (墨迹含 2pt 边距无交 ⇒ AA 像素亦无交 ⇒ 逐像素恒等); hash 不等=重排引入视觉差
+static void checkReorderPixelEquivalence(const std::string& pdf, int page, double dpi,
+                                         const char* tag) {
+    FPDF_DOCUMENT d = FPDF_LoadDocument(pdf.c_str(), nullptr);
+    FPDF_PAGE pg = d ? FPDF_LoadPage(d, page) : nullptr;
+    if (!pg) { if (d) FPDF_CloseDocument(d); printf("[SKIP] %s 页载入失败\n", tag); return; }
+    const int nTop = FPDFPage_CountObjects(pg);
+    std::vector<int> layerable;   // 可成层对象(与 extract 侧同判定), objIndex 升序
+    for (int i = 0; i < nTop; i++) {
+        FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+        if (!o) continue;
+        if (pdfvec::objIsImage(o) || pdfvec::objExtractable(o) ||
+            FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_TEXT) layerable.push_back(i);
+    }
+    // 基线: 未重排的干净全页渲染(也验证 stratum Clean 复用后 doc 不污染 — 末尾复比)
+    PageBg full0;
+    CHECK(renderPageBackgroundOnly(pdf, page, dpi, full0, false, nullptr),
+          "R6 基线全页渲染");
+    FPDF_ClosePage(pg);
+    FPDF_CloseDocument(d);
+
+    ExtractOptions opt; opt.dpi = dpi;
+    FccProject proj; ExtractStats stt;
+    CHECK(extractPdfPage(pdf, page, proj, opt, &stt), "R6 提取(新分组)");
+    std::vector<int> newOrder;
+    for (const auto& l : proj.layers) {
+        if (l.type == "curve" || l.type == "text" || l.image)
+            newOrder.insert(newOrder.end(), l.objIdx.begin(), l.objIdx.end());
+    }
+    std::vector<int> sortedNew = newOrder;
+    std::sort(sortedNew.begin(), sortedNew.end());
+    CHECK(sortedNew == layerable, "R6 新序对象集=可成层集(不丢不重)");
+
+    std::vector<uint8_t> cOld, cNew;
+    CHECK(compositeByOrder(pdf, page, nTop, dpi, layerable, cOld), "R6 旧序合成");
+    CHECK(compositeByOrder(pdf, page, nTop, dpi, newOrder, cNew), "R6 新序合成");
+    const uint64_t hOld = hashRgba(cOld), hNew = hashRgba(cNew);
+    size_t diffBytes = 0; int maxDiff = 0;
+    if (cOld.size() == cNew.size())
+        for (size_t i = 0; i < cOld.size(); i++)
+            if (cOld[i] != cNew[i]) { diffBytes++; maxDiff = std::max(maxDiff, std::abs((int)cOld[i] - (int)cNew[i])); }
+    printf("  [info] R6 %s: 对象=%zu 层=%zu 旧序hash=%s 新序hash=%s diffBytes=%zu maxDiff=%d\n",
+           tag, layerable.size(), proj.layers.size(), sigToHex(hOld).c_str(),
+           sigToHex(hNew).c_str(), diffBytes, maxDiff);
+    CHECK(hOld == hNew, "R6 重排前后整页合成逐像素 hash 一致");
+
+    // doc Clean 池复用完整性: 大量 stratum 删渲后全页渲染仍 == 基线
+    PageBg full1;
+    CHECK(renderPageBackgroundOnly(pdf, page, dpi, full1, false, nullptr), "R6 复渲全页");
+    CHECK(hashRgba(full1.rgba) == hashRgba(full0.rgba),
+          "R6 stratum(Clean 复用)不污染 doc(复渲 hash == 基线)");
 }
 
 // (#2968 分段产层权威断言): PDFium 枚举构造期望可成层序列(CURVE/IMAGE/TEXT)的
@@ -117,12 +219,16 @@ static void checkSegmentLayers(const std::vector<FccLayer>& layers, int page,
         if (l.type == "curve" || l.type == "text" || l.image)
             gotAll.insert(gotAll.end(), l.objIdx.begin(), l.objIdx.end());
     }
-    CHECK(gotCurve == wantCurve, "curve 层数 = 连续 CURVE 段数(合并产层)");
-    CHECK(gotText == wantText, "text 层数 = 连续 TEXT 段数(合并产层)");
-    CHECK(gotImg == wantImg, "image 层数 = IMAGE 对象数(逐对象一层)");
+    CHECK(gotCurve <= wantCurve, "curve 层数 <= 连续 CURVE 段数(#2968 分段 + R6 跨夹层只增合并)");
+    CHECK(gotText <= wantText, "text 层数 <= 连续 TEXT 段数(#2968 分段 + R6 跨夹层只增合并)");
+    CHECK(gotImg == wantImg, "image 层数 = IMAGE 对象数(逐对象一层, R6 不合并)");
     std::sort(wantAll.begin(), wantAll.end());
     std::sort(gotAll.begin(), gotAll.end());
     CHECK(gotAll == wantAll, "层组覆盖对象集 = 全部可成层对象(与逐对象版一致, 不丢不重)");
+    printf("  [info] %s: 段数期望 curve=%zu text=%zu → 实际 curve=%zu text=%zu(合并降 %zu+%zu)\n",
+           tag, wantCurve, wantText, gotCurve, gotText,
+           wantCurve - gotCurve, wantText - gotText);
+    CHECK(stackOrderedByObjIdx(layers, page), tag);
 }
 
 int main() {
@@ -162,7 +268,7 @@ int main() {
     }
     CHECK(nCurve >= 1, "#2968 curve 段层(连续同类合并)");
     CHECK(nText >= 1, "#2968 text 段层(#2947 文本对象成层)");
-    checkSegmentLayers(proj.layers, 0, pdf, "#2968 z序断言: 层栈=组首objIndex升序");
+    checkSegmentLayers(proj.layers, 0, pdf, "#2983-R6 z序断言: 同类型层 objIndex 全局升序");
     CHECK(bgL && bgL->name == "P1 PDF 背景", "transparent bg layer");
     CHECK(bgL && bgL->rgba.size() == (size_t)533 * 400 * 4, "bg rgba size");
     CHECK(txL && !txL->textboxes.empty() && txL->page == 0, "text layer present (#2947)");
@@ -400,8 +506,10 @@ int main() {
         }
     }
 
-    // ---- (#2968) test.pdf 分层合并降层数断言: P1 逐对象版 29 层(bg+28 对象) →
-    // 分段合并后 bg + 2 曲线段 + 2 文本段 + 3 图像 = 8 层, 各段 objIndex 集合精确 ----
+    // ---- (#2968/#2983-R6) test.pdf 分层合并降层数断言: P1 逐对象版 29 层(bg+28
+    // 对象) → #2968 连续分段 = 8 层 → R6 不相交重排跨夹层再合并 = bg + 1 curve +
+    // 1 text + 3 image = 6 层(V{0-7}+V{13-20} 跨 T{8-11}/img12 并组; T{8-11}+T{23-27}
+    // 跨 img12/V/img21/img22 并组 — 夹层与前后同类型层墨迹均无交) ----
     if (std::filesystem::exists("test.pdf")) {
         FccProject tp; ExtractStats tts;
         CHECK(extractPdfPage("test.pdf", 0, tp, opt, &tts), "#2968 test.pdf 提取");
@@ -413,35 +521,42 @@ int main() {
             else if (l.image) nI++;
             else nBg++;
         }
-        printf("  [info] #2968 test.pdf P1: bg=%zu curve段=%zu text段=%zu image=%zu 总层=%zu\n",
+        printf("  [info] #2983-R6 test.pdf P1: bg=%zu curve组=%zu text组=%zu image=%zu 总层=%zu\n",
                nBg, nC, nT, nI, tp.layers.size());
-        CHECK(tp.layers.size() == 8, "#2968 P1 分段合并后 8 层(逐对象版 29)");
-        CHECK(nBg == 1 && nC == 2 && nT == 2 && nI == 3,
-              "#2968 P1 = bg + 2曲线段 + 2文本段 + 3图像(≈8 层而非 29)");
-        // 各段 objIndex 集合精确(生成序: 8 fill → 4 text → img → 8 stroke → img → img → 5 text)
-        CHECK(segs.size() == 4, "#2968 分段层(曲线/文本)共 4 层");
-        if (segs.size() == 4) {
-            std::vector<int> s0 = {0,1,2,3,4,5,6,7}, s1 = {8,9,10,11},
-                             s2 = {13,14,15,16,17,18,19,20}, s3 = {23,24,25,26,27};
+        CHECK(tp.layers.size() == 6, "#2983-R6 P1 重排合并后 6 层(#2968 8 层, 逐对象版 29)");
+        CHECK(nBg == 1 && nC == 1 && nT == 1 && nI == 3,
+              "#2983-R6 P1 = bg + curve跨夹合并 + text跨夹合并 + 3图像");
+        CHECK(segs.size() == 2, "#2983-R6 分组层(curve/text)共 2 层");
+        if (segs.size() == 2) {
+            std::vector<int> s0 = {0,1,2,3,4,5,6,7,13,14,15,16,17,18,19,20},
+                             s1 = {8,9,10,11,23,24,25,26,27};
             CHECK(segs[0]->type == "curve" && segs[0]->objIdx == s0 &&
-                  segs[0]->name == "P1 矢量1-8", "#2968 段1 objIdx 集合+层名(矢量1-8)");
+                  segs[0]->name == "P1 矢量1-21", "#2983-R6 curve 跨夹并组(16 对象, z 序保持)");
             CHECK(segs[1]->type == "text" && segs[1]->objIdx == s1 &&
-                  segs[1]->name == "P1 文本9-12", "#2968 段2 objIdx 集合+层名(文本9-12)");
-            CHECK(segs[2]->type == "curve" && segs[2]->objIdx == s2 &&
-                  segs[2]->name == "P1 矢量14-21", "#2968 段3 objIdx 集合+层名(矢量14-21)");
-            CHECK(segs[3]->type == "text" && segs[3]->objIdx == s3 &&
-                  segs[3]->name == "P1 文本24-28", "#2968 段4 objIdx 集合+层名(文本24-28)");
+                  segs[1]->name == "P1 文本9-28", "#2983-R6 text 跨夹并组(9 对象, z 序保持)");
             // curve 层带分段表(每对象 1 曲线): "0:1|1:1|..."
-            CHECK(segs[0]->objSegs.find("0:1|1:1|") == 0 && !segs[2]->objSegs.empty(),
-                  "#2968 fcc_objsegs 分段表(逐对象曲线数)");
-            // 图像层锚: obj12/21/22
+            CHECK(segs[0]->objSegs.find("0:1|1:1|") == 0 &&
+                  segs[0]->objSegs.find("13:1") != std::string::npos,
+                  "#2983-R6 fcc_objsegs 跨夹分段表(逐对象曲线数)");
+            // 图像层锚: obj12/21/22(逐对象, 被 curve/text 组跨过但自身不成组)
             std::vector<int> imgAnchors;
             for (const auto& l : tp.layers) if (l.image) imgAnchors.push_back(l.objIdx[0]);
             CHECK(imgAnchors == (std::vector<int>{12, 21, 22}),
-                  "#2968 图像层逐对象锚 12/21/22(IMAGE 打断分段)");
+                  "#2983-R6 图像层逐对象锚 12/21/22(层位随重排上移)");
         }
+        // ---- (#2983-R6) 逐像素视觉等价: 旧序(=objIndex 升序 #2968 有效叠放序) vs
+        // 新序(重排层栈 flatten) 整页合成 hash 一致 ----
+        checkReorderPixelEquivalence("test.pdf", 0, opt.dpi, "test.pdf P1");
     } else {
         printf("[SKIP] test.pdf 不存在, 先运行 python test/gen_test_layered_pdf.py\n");
+    }
+
+    // ---- (#2983-R6) test3.pdf(#2983 报告页, 72 页幻灯片)抽样页逐像素视觉等价 ----
+    if (std::filesystem::exists("../temp/test3.pdf")) {
+        checkReorderPixelEquivalence("../temp/test3.pdf", 0, opt.dpi, "test3.pdf P1");
+        checkReorderPixelEquivalence("../temp/test3.pdf", 5, opt.dpi, "test3.pdf P6");
+    } else {
+        printf("[SKIP] ../temp/test3.pdf 不存在(2983 复现页, 可选)\n");
     }
 
     // ---- 空页/坏文件容错 ----

@@ -34,21 +34,29 @@ struct ExtractOptions {
     bool includeBackground = true;  // 背景位图层(剥离矢量后渲染)
 };
 
-// PDF 页 → FccProject。(#2968 同类连续分段合并产层, 根治 #15115 层过多) 层栈(底→顶)
-// = [残底 "P{n} PDF 背景"(整页同源渲染)] + 该页**可成层**顶层对象按 objIndex 升序
-// 归并为 z 序列后的分段层(每层宿主侧仅一张 stratum 纹理+一次绘制):
+// PDF 页 → FccProject。(#2968 同类分段合并 + #2983-R6 不相交重排合并产层,
+// 根治 #15115 层过多) 层栈(底→顶) = [残底 "P{n} PDF 背景"(整页同源渲染)] +
+// 该页**可成层**顶层对象按 objIndex 升序归并为 z 序列后的分组层(每层宿主侧
+// 仅一张 stratum 纹理+一次绘制):
 //   IMAGE XObject   → 逐对象一层 normal 像素层 "P{n} 图像<i>"(不合并, fcc_objidx=<i>)
-//   连续 CURVE 段   → 一个 curve 层 "P{n} 矢量<first+1>"(段多对象名带范围
+//   CURVE 组(段)    → 一个 curve 层 "P{n} 矢量<first+1>"(段多对象名带范围
 //                     "<first+1>-<last+1>"; curves=各对象曲线按 objIndex 序拼接,
 //                     fcc_objidx=组内对象序 csv, fcc_objsegs="objIdx:曲线数|...")
-//   连续 TEXT 段    → 一个 text 层 "P{n} 文本<first+1>"(范围名同上; textboxes=
+//   TEXT 组(段)     → 一个 text 层 "P{n} 文本<first+1>"(范围名同上; textboxes=
 //                     各对象 run 汇总, srcRuns.objIndex 逐 run 保留)
-//   被 IMAGE/异类打断另起一组 → 层栈=组首 objIdx 升序=PDF z 序, 严禁跨异类合并穿插;
+//   分组规则: ①(#2968) z 序连续同类分段直接并组; ②(#2983-R6) 同类型项跨异类
+//   夹层上拉并组 — 仅当全部夹层的**每个对象**与"被拉项"及"前同类型组的每个
+//   对象"bbox 均无交(pt 空间含 ~2pt 安全边距; ink bbox=曲线锚点+贝塞尔控制点
+//   包络±描边半宽/run 字符盒并集/图像矩阵四角)。夹层与前后同类型层各对象墨迹
+//   不相交 ⇒ 交换不相交集合的块序视觉等价(合成逐像素一致, 单测实证; 按对象而
+//   非组并集 hull 判定 — hull 在 V-T-V 三明治形态恒含夹层, 会完全无法合并)。
+//   同类型组内对象相对 z 序恒保持(= 组项仅来自该类型子序列的连续区间);
+//   无墨对象(空曲线/无字符)恒可跨。
 //   i = objIndex+1; 不可成层对象(含杂 FORM/SHADING/提取失败 IMAGE)不产层, 只留残底。
 //   坐标: PDF pt(左下原点 y↑) → 归一化 [0,1] y↓; page=0-based 归宿属性。
 //   metadata: {"fcc_edit_source","pdf_page","pdf_dpi","pdf_canvas_pt_*","pdf_page_sigs",
 //   "pdf_obj_sigs","pdf_img_sigs","pdf_text_sigs"} 写回闭环用(pdf_obj_sigs=逐对象曲线
-//   hash, objIndex 升序 — 与层分段结构无关, 逐对象基线口径不变)
+//   hash, objIndex 升序 — 与层分组结构无关, 逐对象基线口径不变)
 // 失败返回 false(outProj 可能部分填充, 调用方应弃用)
 bool extractPdfPage(const std::string& pdfPath, int pageIndex,
                     pdffcc::FccProject& outProj,

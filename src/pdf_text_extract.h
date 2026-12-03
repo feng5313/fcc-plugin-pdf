@@ -61,7 +61,8 @@ TextBox runToTextBox(const ExtractedRun& r, double wPt, double hPt, double dpi);
 
 // (#2995) 提取产物代际: 提取算法变更时递增(防磁盘缓存陈旧)。提取产物
 // metadata.json 写入 "pdf_extract_rev"; 缓存命中须等于本常量, 否则重提取覆盖。
-constexpr int kExtractRev = 2;
+// (#2983-R6) 3 = 图层 z 序不相交重排合并(层分组结构变化, 旧产物层数/分组过时)
+constexpr int kExtractRev = 3;
 
 // (#2995) 行级+段落级聚合: 段内 runs → TextBox 列表(修"每字一框": 逐字排版
 // PDF 每字符一个文本对象 → 基线行分组 + 行内 l 升序 + 样式一致 + 间隙/标点规则

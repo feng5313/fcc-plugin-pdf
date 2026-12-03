@@ -95,6 +95,31 @@ static std::vector<double> pathPointsQuant(FPDF_PAGEOBJECT o) {
     return v;
 }
 
+// (#2983-R6) 页渲染 FNV-1a hash(96dpi 透明底 BGRA 逐字节): 无 GC 渲染能力
+// 验证的度量口径 — 与 parallel 测试 hashRgba 同算法
+static uint64_t renderPageHash(FPDF_PAGE pg) {
+    const double wPt = FPDF_GetPageWidth(pg);
+    const double hPt = FPDF_GetPageHeight(pg);
+    int w = (int)(wPt * 96.0 / 72.0 + 0.5), h = (int)(hPt * 96.0 / 72.0 + 0.5);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    FPDF_BITMAP bmp = FPDFBitmap_Create(w, h, 1);   // BGRA(stratum 同口径)
+    uint64_t hh = 14695986419422450485ULL;
+    if (bmp) {
+        FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0x00000000);
+        FPDF_RenderPageBitmap(bmp, pg, 0, 0, w, h, 0, 0);
+        const uint8_t* p = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
+        const int stride = FPDFBitmap_GetStride(bmp);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w * 4; x++) {
+                hh ^= p[(size_t)y * stride + x];
+                hh *= 1099511628211ULL;
+            }
+        FPDFBitmap_Destroy(bmp);
+    }
+    return hh;
+}
+
 int main() {
     printf("=== pdf_zorder API 单测 ===\n");
     std::filesystem::path tmp = std::filesystem::temp_directory_path() / "fcc_zorder";
@@ -193,6 +218,98 @@ int main() {
         printf("\n");
         FPDF_ClosePage(pg2);
         FPDF_CloseDocument(d2);
+    }
+
+    // ---- T4: RemoveObject 后不 GenerateContent 直接渲染(stratum Clean 化前提) ----
+    // (#2983-R6) 前提验证: PDFium 渲染走页对象内存列表(非重解析内容流) →
+    // 删除后无需 GenerateContent 即可渲染出删除效果; 与 GC 路径逐像素一致
+    {
+        FPDF_DOCUMENT d4 = loadDoc(bytes);
+        FPDF_PAGE pg4 = d4 ? FPDF_LoadPage(d4, 0) : nullptr;
+        CHECK(pg4 != nullptr, "T4 load page");
+        const int n4 = (int)objTypes(pg4).size();
+        const uint64_t hFull = renderPageHash(pg4);
+        FPDF_PAGEOBJECT text = FPDFPage_GetObject(pg4, n4 - 1);
+        CHECK(text != nullptr, "T4 text obj handle");
+        CHECK(FPDFPage_RemoveObject(pg4, text), "T4 remove TEXT");
+        const uint64_t hNoGc = renderPageHash(pg4);   // 无 GenerateContent 渲染
+        FPDF_ClosePage(pg4);
+        FPDF_CloseDocument(d4);
+        FPDF_DOCUMENT d5 = loadDoc(bytes);            // 对照: GC 路径
+        FPDF_PAGE pg5 = d5 ? FPDF_LoadPage(d5, 0) : nullptr;
+        CHECK(pg5 != nullptr, "T4 load page (gc path)");
+        FPDF_PAGEOBJECT text2 = FPDFPage_GetObject(pg5, n4 - 1);
+        CHECK(text2 != nullptr, "T4 text handle (gc path)");
+        CHECK(FPDFPage_RemoveObject(pg5, text2), "T4 remove TEXT (gc path)");
+        CHECK(FPDFPage_GenerateContent(pg5), "T4 generate content");
+        const uint64_t hGc = renderPageHash(pg5);
+        FPDF_ClosePage(pg5);
+        FPDF_CloseDocument(d5);
+        CHECK(hNoGc != hFull, "T4: 删除生效(渲染已变化, 非重解析内容流)");
+        CHECK(hNoGc == hGc, "T4: 无GC渲染 == GC渲染(逐像素hash一致)");
+        printf("  [info] T4 hFull=%llx hNoGc=%llx hGc=%llx\n",
+               (unsigned long long)hFull, (unsigned long long)hNoGc,
+               (unsigned long long)hGc);
+    }
+
+    // ---- T5: 同 doc 多 keep 集逐次删渲(doc 池 Clean 复用前提) ----
+    // (#2983-R6) 前提验证: 页内存态删除+ClosePage 不污染 doc — 重 LoadPage
+    // 对象集恢复; SaveAsCopy 不持久化未 GC 的删除; 同 doc 逐次不同删除集
+    // 渲染互不干扰(engine Clean 池复用 stratum 的正确性基础)
+    {
+        FPDF_DOCUMENT d6 = loadDoc(bytes);
+        FPDF_PAGE pg6 = d6 ? FPDF_LoadPage(d6, 0) : nullptr;
+        CHECK(pg6 != nullptr, "T5 load page");
+        const int n5 = (int)objTypes(pg6).size();
+        const uint64_t hFull0 = renderPageHash(pg6);
+        FPDF_ClosePage(pg6);
+        // stratum 式 #1: 删前半对象 → 渲染 → 关页(无 GC; 先收集句柄再删,
+        // 边删边取会因列表左移取错对象 — 与 renderPageStratum 同口径)
+        const int half = n5 / 2;
+        uint64_t hS1 = 0, hS2 = 0;
+        {
+            FPDF_PAGE pg = FPDF_LoadPage(d6, 0);
+            std::vector<FPDF_PAGEOBJECT> rm;
+            for (int i = 0; i < half; i++) rm.push_back(FPDFPage_GetObject(pg, i));
+            for (FPDF_PAGEOBJECT o : rm) FPDFPage_RemoveObject(pg, o);
+            hS1 = renderPageHash(pg);
+            FPDF_ClosePage(pg);
+        }
+        // 重载页: 对象数恢复 + 全页渲染不变(doc 未被内存态删除污染)
+        {
+            FPDF_PAGE pg = FPDF_LoadPage(d6, 0);
+            CHECK((int)objTypes(pg).size() == n5, "T5: 重载页对象集恢复(doc 无页字典污染)");
+            CHECK(renderPageHash(pg) == hFull0, "T5: 重载页渲染 == 原始全页(池复用安全)");
+            FPDF_ClosePage(pg);
+        }
+        // stratum 式 #2: 删后半对象 → 渲染(与 #1 互不干扰; 同口径先收集)
+        {
+            FPDF_PAGE pg = FPDF_LoadPage(d6, 0);
+            std::vector<FPDF_PAGEOBJECT> rm;
+            for (int i = half; i < n5; i++) rm.push_back(FPDFPage_GetObject(pg, i));
+            for (FPDF_PAGEOBJECT o : rm) FPDFPage_RemoveObject(pg, o);
+            hS2 = renderPageHash(pg);
+            FPDF_ClosePage(pg);
+        }
+        CHECK(hS1 != hS2 && hS1 != hFull0 && hS2 != hFull0,
+              "T5: 两个 keep 集渲染互异且均非全页");
+        // 保存完整性: 未 GC 的删除不持久化(SaveAsCopy 后内容 == 原始)
+        {
+            std::string p6 = (tmp / "t5.pdf").string();
+            CHECK(saveDoc(d6, p6), "T5 save doc");
+            auto b6 = readBytes(p6);
+            FPDF_DOCUMENT d7 = loadDoc(b6);
+            FPDF_PAGE pg7 = d7 ? FPDF_LoadPage(d7, 0) : nullptr;
+            CHECK(pg7 != nullptr, "T5 reload saved");
+            CHECK((int)objTypes(pg7).size() == n5, "T5: 保存重载对象数不变(删除未持久化)");
+            CHECK(renderPageHash(pg7) == hFull0, "T5: 保存重载渲染 == 原始全页");
+            FPDF_ClosePage(pg7);
+            FPDF_CloseDocument(d7);
+        }
+        FPDF_CloseDocument(d6);
+        printf("  [info] T5 hFull=%llx hS1=%llx hS2=%llx\n",
+               (unsigned long long)hFull0, (unsigned long long)hS1,
+               (unsigned long long)hS2);
     }
 
     printf("=== 结果: pass=%d fail=%d ===\n", g_pass, g_fail);

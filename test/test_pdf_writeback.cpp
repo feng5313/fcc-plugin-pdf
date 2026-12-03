@@ -42,17 +42,23 @@ static bool hasStrokeColor(const std::vector<FccCurve>& cs, uint8_t r, uint8_t g
     return false;
 }
 
-// (#2968 z序断言) 带锚层(分段合并): 组内 objIdx 严格升序, 层间首值严格升序
-// (= 组首 objIndex 升序 = PDF z 序, 严禁跨异类合并穿插)
+// (#2968/#2983-R6 z序断言) 带锚层: 组内 objIdx 严格升序; **同类型**(curve/text)
+// 跨层 objIdx 全局升序(重排并组只跨异类夹层, 同类型相对次序恒保持), IMAGE 同理;
+// 跨类型层区间允许穿插(R6 不相交重排语义)
 static bool stackOrderedByObjIdx(const std::vector<FccLayer>& layers, int page) {
-    int prev = -1;
+    int prevC = -1, prevT = -1, prevI = -1;
     for (const auto& l : layers) {
         if (page >= 0 && l.page != page) continue;
         if (l.objIdx.empty()) continue;
         for (size_t i = 1; i < l.objIdx.size(); i++)
             if (l.objIdx[i] <= l.objIdx[i - 1]) return false;
-        if (l.objIdx[0] <= prev) return false;
-        prev = l.objIdx.back();
+        int* prev = nullptr;
+        if (l.type == "curve") prev = &prevC;
+        else if (l.type == "text") prev = &prevT;
+        else if (l.image) prev = &prevI;
+        else continue;
+        if (l.objIdx[0] <= *prev) return false;
+        *prev = l.objIdx.back();
     }
     return true;
 }
@@ -90,7 +96,7 @@ int main() {
     CHECK(curveLayers >= 1, "#2968 curve 段层(连续同类合并)");
     CHECK(bgL && bgL->name == "P1 PDF 背景", "bg layer");
     CHECK(txL && !txL->textboxes.empty(), "text layer (#2947)");
-    CHECK(stackOrderedByObjIdx(proj.layers, 0), "#2968 z序断言: 层栈=组首objIndex升序");
+    CHECK(stackOrderedByObjIdx(proj.layers, 0), "#2968 z序断言: 组首objIndex升序→同类型层objIndex全局升序(#2983-R6)");
     // 段层带分段表 fcc_objsegs(段内对象数>1 时非空, 单对象段也写)
     bool segsOk = true;
     for (const auto& l : proj.layers)
@@ -188,7 +194,7 @@ int main() {
     printf("  [info] 重提取: curve段层=%zu total=%zu layers=%zu\n",
            curveLayers2, c2.size(), proj2.layers.size());
     CHECK(curveLayers2 >= 1, "#2968 重提取仍分段合并(未退化为聚合)");
-    CHECK(stackOrderedByObjIdx(proj2.layers, 0), "#2968 z序断言: 重提取层栈=组首objIndex升序");
+    CHECK(stackOrderedByObjIdx(proj2.layers, 0), "#2968 z序断言: 重提取组首objIndex升序→同类型层objIndex全局升序(#2983-R6)");
     CHECK(c2.size() == total1, "curve count preserved");
     CHECK(hasFillColor(c2, 0, 255, 255), "edited cyan fill roundtrip");
     CHECK(!hasFillColor(c2, 255, 0, 0), "original red replaced (重建语义)");
@@ -334,7 +340,7 @@ int main() {
             CHECK(p0a == p0b && p0a > 0, "multi: untouched page content preserved");
             bool zOk = true;
             for (int p = 0; p < 5; p++) if (!stackOrderedByObjIdx(rp.layers, p)) zOk = false;
-            CHECK(zOk, "#2968 z序断言: 多页重提取各页层栈=组首objIndex升序");
+            CHECK(zOk, "#2968 z序断言: 多页重提取各页组首objIndex升序→同类型层objIndex全局升序(#2983-R6)");
         }
     }
 
