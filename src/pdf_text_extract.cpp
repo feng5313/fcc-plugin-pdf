@@ -94,7 +94,23 @@ static void extractRuns(FPDF_PAGE page, FPDF_TEXTPAGE tp, PageText& out, TextExt
             r.objIndex = ti->second;
             r.liveObj = FPDFPage_GetObject(page, ti->second);   // 删除用指针(先集后删)
             // run 首字符: 对象级样式快照(字体/字号/颜色/描边/渲染模式)
+            // (#2983-R12) 有效字号 = Tf × Tm矩阵垂直缩放: FPDFText_GetFontSize
+            // 只回报 Tf 操作符字号(text space, 不含 Tm 矩阵缩放 — 源码口径
+            // CPDF_TextObject::GetFontSize() = text_state().GetFontSize()); 矩阵
+            // 缩放字体(Word/CID 排版常见 Tf=1 + Tm=9.5 等)回报严重失真。Tm 矩
+            // 阵 y 轴方向矢量 = (m.c, m.d), 其模长即字形高度缩放因子(对旋转/
+            // 非等比矩阵同义)。GetCharBox/GetCharOrigin 已含 Tm(实际渲染口径),
+            // 乘上 yScale 后字号与几何同口径。矩阵缺失/奇异 → 保持 Tf 原值
+            // (<4pt 失真场景由 effSizePt 的 ink 兜底覆盖)。
             r.fontSizePt = (float)FPDFText_GetFontSize(tp, i);
+            {
+                FS_MATRIX tm = {};
+                if (FPDFText_GetMatrix(tp, i, &tm)) {
+                    const double ys = std::hypot((double)tm.c, (double)tm.d);
+                    if (std::isfinite(ys) && ys > 1e-4)
+                        r.fontSizePt = (float)((double)r.fontSizePt * ys);
+                }
+            }
             unsigned R = 0, G = 0, B = 0, A = 0;
             if (FPDFText_GetFillColor(tp, i, &R, &G, &B, &A)) {
                 r.fill[0] = (uint8_t)R; r.fill[1] = (uint8_t)G; r.fill[2] = (uint8_t)B; r.fill[3] = (uint8_t)A;
@@ -266,11 +282,10 @@ bool isLeadPunct(uint32_t cp) {
 // E 空格插入条件字符域: 可见 ASCII(0x21-0x7E)
 bool isAsciiVisible(uint32_t cp) { return cp >= 0x21 && cp <= 0x7E; }
 
-// (#2995) 有效字号(pt): PDFium 对 Type0/矩阵缩放字体可能回报 1.0 等失真值
-// (test3.pdf 实测 ink 高 12pt 回报 1pt → 全部字号相关阈值失真 ~12×)。
-// 回报 ≥4pt 视为可信; 否则用 run ink 高度兜底(全角字 ≈ em, 行内阈值足够稳)。
-// 只用于聚合阈值与框 fontSizePx(渲染尺寸), 不改 ExtractedRun.fontSizePt
-// (runQuantHash/srcRuns 写回配对口径不动)。
+// (#2995) 有效字号(pt): 提取时 fontSizePt 已含 Tm 矩阵缩放(#2983-R12), 矩阵
+// 缺失/奇异时 Tf 失真回报仍可能 <4pt(Type0 常见 Tf=1) — 回报 ≥4pt 视为可信;
+// 否则用 run ink 高度兜底(全角字 ≈ em, 行内阈值足够稳)。
+// 只用于聚合阈值与框 fontSizePx(渲染尺寸)。
 double effSizePt(const ExtractedRun& r) {
     const double ink = r.t - r.b;
     if ((double)r.fontSizePt >= 4.0) return (double)r.fontSizePt;
@@ -387,8 +402,9 @@ std::vector<TextBox> runsToTextBoxes(const std::vector<ExtractedRun>& runs,
         const ExtractedRun& fr = *s.m[0];   // 首成员样式
         b.fontFamily = fr.familyName.empty() ? fr.baseFontName : fr.familyName;
         {
-            // 渲染字号: 回报可信(≥4pt)用回报; 失真用段 union ink 高(≈em;
-            // 单字符 ink≈0.72em 偏小, 段级含高矮字并集更接近 em)
+            // 渲染字号: fontSizePt 已含 Tm 缩放(#2983-R12); 矩阵缺失的失真回报
+            // (<4pt)用段 union ink 高兜底(单字符 ink≈0.72em 偏小, 段级含高矮字
+            // 并集更接近 em)
             const double fsPt = (double)fr.fontSizePt >= 4.0
                 ? (double)fr.fontSizePt : (tMax - bMin);
             b.fontSizePx = (float)(fsPt * dpi / 72.0);
@@ -570,8 +586,9 @@ std::vector<TextBox> runsToTextBoxes(const std::vector<ExtractedRun>& runs,
         b.text = std::move(text);
         b.fontFamily = f0.fontFamily;
         {
-            // 段落渲染字号: 回报可信取首段首成员; 失真用首行 union ink 高(≈em,
-            // 单字符 ink≈0.72em 偏小 — 行级并集更近)
+            // 段落渲染字号: fontSizePt 已含 Tm 缩放(#2983-R12); 矩阵缺失的失真
+            // 回报(<4pt)用首行 union ink 高兜底(单字符 ink≈0.72em 偏小 — 行级
+            // 并集更近)
             const ExtractedRun& pfr = *lbs[rows[para[0]].segs[0]].first;
             const double fsPt = (double)pfr.fontSizePt >= 4.0
                 ? (double)pfr.fontSizePt
