@@ -227,6 +227,11 @@ TextBox runToTextBox(const ExtractedRun& r, double wPt, double hPt, double dpi) 
         float m[16] = {c, -s, 0, 0, s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         memcpy(b.transform, m, sizeof m);
     }
+    // (#2985) 首字符 origin 锚(仅轴向文本, PDF y↑ → 画布 y↓ 翻转); 不参与 originHash
+    if (!r.ox.empty() && !r.oy.empty() && std::abs(r.angleRad) < 1e-6f) {
+        b.originX = (float)(r.ox[0] / wPt);
+        b.baselineY = (float)(1.0 - r.oy[0] / hPt);
+    }
     TextRunSrc src;
     src.objIndex = r.objIndex;
     src.hash = r.hash;

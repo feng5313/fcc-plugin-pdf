@@ -63,7 +63,7 @@ uint64_t textBoxQuantHash(const TextBox& b) {
     h = fnvI(h, q1e4(b.x)); h = fnvI(h, q1e4(b.y));
     h = fnvI(h, q1e4(b.w)); h = fnvI(h, q1e4(b.h));
     h = fnvStr(h, b.text);
-    h = fnvStr(h, b.fontPath);
+    // (#2983) fontPath 不参与内容签名: 它是 fontFamily 的派生解析产物(宿主惰性补齐), 计入会误判未编辑提取项已编辑 — 与宿主 editor_text.cpp textItemQuantHash 同步剔除。
     h = fnvStr(h, b.fontFamily);
     h = fnvI(h, q1e4(b.fontSizePx));
     h = fnvI(h, b.italic); h = fnvI(h, b.bold); h = fnvI(h, b.weight);
@@ -117,6 +117,9 @@ std::string encodeTextBoxesAttr(const std::vector<TextBox>& boxes) {
         s += ";TF:";
         for (int i = 0; i < 16; i++) { if (i) s += ","; s += f4(b.transform[i]); }
         s += ";MS:" + std::to_string(b.materialSlot);
+        // (#2985) 提取项首字符 origin 锚(位置元数据, 不参与量化签名 — 同 BT 模式)
+        if (b.originX >= 0.f && b.baselineY >= 0.f)
+            s += ";OG:" + f4(b.originX) + "," + f4(b.baselineY);
         if (!b.lines.empty()) {   // 宿主布局结果(写回重建排版): x \x01 y \x01 text \x02 拼接后 b64
             std::string blob;
             for (const auto& ln : b.lines) {
@@ -219,6 +222,15 @@ bool parseTextBoxesAttr(const std::string& attr, std::vector<TextBox>& out) {
                 }
             }
             if (fieldVal(item, "MS", v)) b.materialSlot = atoi(v.c_str());
+            // (#2985) OG=首字符 origin 锚(x, baselineY 归一化); 缺失(旧工程)⇒ -1
+            if (fieldVal(item, "OG", v)) {
+                size_t c1 = v.find(',');
+                if (c1 != std::string::npos) {
+                    b.originX = parseFloatSafe(v.substr(0, c1), -1.f);
+                    b.baselineY = parseFloatSafe(v.substr(c1 + 1), -1.f);
+                    if (b.originX < 0.f || b.baselineY < 0.f) b.originX = b.baselineY = -1.f;
+                }
+            }
             if (fieldVal(item, "LS", v)) {   // 布局行: x \x01 y \x01 text \x02
                 std::string blob;
                 if (b64Decode(v, blob)) {

@@ -44,6 +44,9 @@ struct TextBox {
     float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     int materialSlot = -1;
 
+    // (#2985) 提取项首字符 origin 锚(x, baselineY 归一化): 负=无; 序列化 ";OG:", 不参与 textBoxQuantHash
+    float originX = -1.f, baselineY = -1.f;
+
     std::vector<TextRunSrc> srcRuns;    // 空 = 用户新建(写回时新建文本对象)
     std::vector<TextLine> lines;        // 宿主布局(编辑/新建框写回重建用; 空=未布局)
     uint64_t originHash = 0;            // 提取时该框内容的量化签名(未编辑判定基线)

@@ -1,4 +1,6 @@
 // pdf_text_writeback.cpp — (#2947) 文本图层写回实现
+// (#2994) 编辑框写回复用原对象嵌入字体(FPDFTextObj_GetFont, 句柄挂doc生命周期,
+// 禁FPDFFont_Close); 新建框/查不到才嵌入 fontPath 文件(零新增嵌入优先)。
 #include "pdf_text_writeback.h"
 #include "pdf_text_format.h"
 #include "pdf_paths.h"
@@ -123,6 +125,8 @@ bool writePageTextObjects(FPDF_DOCUMENT doc, FPDF_PAGE page,
         return false;
     };
     std::vector<FPDF_PAGEOBJECT> doomed;
+    // (#2994) 原对象字体(键=run hash): 删除前捕获; 句柄挂doc生命周期, 禁FPDFFont_Close
+    std::map<uint64_t, FPDF_FONT> origFonts;
     for (const auto& lr : liveRuns) {
         if (lr.objIndex < 0) continue;
         bool captured = !baseRunHashes.empty() && baseRunHashes.count(lr.hash) != 0;
@@ -133,7 +137,13 @@ bool writePageTextObjects(FPDF_DOCUMENT doc, FPDF_PAGE page,
         }
         // liveObj=提取时刻指针(先集后删模式, 免矢量/文本交叉删除的索引漂移)
         FPDF_PAGEOBJECT o = lr.liveObj;
-        if (o && FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_TEXT) doomed.push_back(o);
+        if (o && FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_TEXT) {
+            if (!origFonts.count(lr.hash)) {          // 同 hash 多对象取首个非空
+                FPDF_FONT f = FPDFTextObj_GetFont(o); // 须在 RemoveObject 前取
+                if (f) origFonts.emplace(lr.hash, f); // 句柄可能为 null(防御跳过)
+            }
+            doomed.push_back(o);
+        }
         else if (st) st->buildFail++;            // 对象已失效(防御, 原子中止)
     }
     // ---- 2. 删除 doomed(先集指针后删, 避免索引漂移)
@@ -149,17 +159,31 @@ bool writePageTextObjects(FPDF_DOCUMENT doc, FPDF_PAGE page,
         bool isNew = b.srcRuns.empty();
         if (isNew) { if (st) st->boxesNew++; } else { if (st) st->boxesEdited++; }
         if (b.text.empty()) { b.srcRuns.clear(); continue; }   // 删空=删除语义
-        FPDF_FONT font = loadFontCached(doc, b.fontPath, fontCache, &fontFail);
+        // (#2994) 编辑框优先复用原对象嵌入字体(粗细与原文严格一致, 零新增嵌入);
+        // 任一 srcRun hash 命中 origFonts 即用; 查不到或新建框才嵌入 fontPath 文件
+        FPDF_FONT font = nullptr;
+        if (!b.srcRuns.empty()) {
+            for (const auto& s : b.srcRuns) {
+                auto it = origFonts.find(s.hash);
+                if (it != origFonts.end()) { font = it->second; break; }
+            }
+        }
+        if (!font) font = loadFontCached(doc, b.fontPath, fontCache, &fontFail);
         if (!font) font = loadFontCached(doc, "C:\\Windows\\Fonts\\simhei.ttf", fontCache, &fontFail);
         if (!font) { buildFail++; continue; }
         float fontSizePt = (float)((double)b.fontSizePx * 72.0 / dpi);
         float outlineWidthPt = (float)((double)b.outlineWidthPx * 72.0 / dpi);
-        // 布局行(无布局 → 单行回退: 框左上 + 0.8×字号近似基线)
+        // 布局行(无布局 → 单行回退: 优先 OG 精确 origin 锚; 旧 框左上+0.8×字号近似)
         std::vector<TextLine> lines = b.lines;
         if (lines.empty()) {
             TextLine ln;
-            ln.x = b.x * (float)px;                       // 归一化→画布像素
-            ln.y = b.y * (float)py + b.fontSizePx * 0.8f; // 框顶+0.8字号≈基线
+            if (b.originX >= 0.f && b.baselineY >= 0.f) {   // (#2985) 原文首字符基线(精确对位)
+                ln.x = b.originX * (float)px;               // 归一化→画布像素
+                ln.y = b.baselineY * (float)py;
+            } else {
+                ln.x = b.x * (float)px;                       // 归一化→画布像素
+                ln.y = b.y * (float)py + b.fontSizePx * 0.8f; // 框顶+0.8字号≈基线
+            }
             ln.text = b.text;
             lines.push_back(std::move(ln));
         }
