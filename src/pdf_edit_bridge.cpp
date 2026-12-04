@@ -729,6 +729,46 @@ const char* makeEditProject(const char* sourcePath) {
     }
 
     // ---- 无后缀 / "#pN": 懒提取入口页 ----
+    // (#3026) .fcc 工程输入拦截: 宿主(修复前的旧版)会把原生 .fcc 工程路径传入,
+    // 其 mainProjectPathFor 缓存名 .fcc_cache/<stem>.fcc 与工程 stem 同名撞车,
+    // 下方既有缓存命中会把用户打开的原生工程顶替成旧缓存工程(其 metadata 的
+    // fcc_edit_source 指向可能已删除的 PDF → 保存写回必失败)。.fcc 输入时:
+    // 自身可加载且含 pdf_all_pages 的多页全量派生工程 → 直返自身(工程即完整
+    // 数据, 无需缓存); 否则 → nullptr(非插件管理对象, 交还宿主原路径)。
+    // .pdf 输入的既有缓存/提取逻辑不受影响。
+    {
+        std::string realB = real;   // 剥尾部 #pN 页键(防御双页键形态; 常规已由 token 分派剥除)
+        {
+            auto hp = realB.rfind("#p");
+            if (hp != std::string::npos && hp + 2 < realB.size() &&
+                realB.find_first_not_of("0123456789", hp + 2) == std::string::npos)
+                realB.resize(hp);
+        }
+        // 扩展名 .fcc 判定(ASCII 大小写不敏感)
+        bool isFcc = realB.size() >= 4;
+        for (size_t i = 0; isFcc && i < 4; ++i) {
+            char c = realB[realB.size() - 4 + i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            isFcc = (c == ".fcc"[i]);
+        }
+        if (isFcc) {
+            pdffcc::FccProjectIn in;
+            if (pdffcc::loadFccProjectCurves(realB, in) &&
+                in.metadataJson.find("\"pdf_all_pages\"") != std::string::npos) {
+                std::set<int> pages;
+                for (const auto& l : in.layers)
+                    if (l.page >= 0) pages.insert(l.page);
+                if (pages.size() > 1) {
+                    fprintf(stderr, "[pdf-bridge] (#3026) .fcc 多页全量派生工程直返自身: "
+                                    "%s pages=%d\n", realB.c_str(), (int)pages.size());
+                    return setBuf(realB);
+                }
+            }
+            fprintf(stderr, "[pdf-bridge] (#3026) .fcc 非插件全量派生工程, 交还宿主: %s\n",
+                    realB.c_str());
+            return nullptr;
+        }
+    }
     std::filesystem::path src = pdfpaths::pdfFsPathFromUtf8(real);
     if (src.empty()) return nullptr;
     int entryPage = -1;
