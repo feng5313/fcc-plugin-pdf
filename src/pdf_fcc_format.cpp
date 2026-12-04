@@ -935,7 +935,7 @@ static bool writeFileBytes(const std::string& path, const std::string& data) {
     return true;
 }
 
-// .fcc 落盘: STORED ZIP(mimetype → data/layerN.png[+data/blank.png] → stack.xml → metadata.json)
+// .fcc 落盘: STORED ZIP(mimetype → data/layerN.png[+data/blank.png] → stack.xml → ".fcc.json")
 // 像素层全部画布尺寸(规避 Krita top-down 误判); 空 rgba 曲线层共享 blank 条目
 bool saveFccProject(const std::string& path, const FccProject& proj) {
     // (#2960) 图层可为空(增量片段=该页无可提取对象); 画布必须有效
@@ -1060,27 +1060,15 @@ bool saveFccProject(const std::string& path, const FccProject& proj) {
     }
     if (!proj.metadataJson.empty()) {
         ZipEntry je;
-        je.name = "metadata.json";
+        je.name = ".fcc.json";   // (#3036) 容器内部元数据条目名(取代旧metadata.json)
         je.data = proj.metadataJson;
         je.crc = crc32Calc(je.data.data(), je.data.size());
         entries.push_back(std::move(je));
     }
     std::string zip = buildZipStore(entries);
     if (!writeFileBytes(path, zip)) return false;
-    // sidecar {dir}/.fcc_cache/{完整文件名含扩展}.fcc.json(镜像主工程
-    // readSidecarFccJson: fname 含 .fcc 扩展); 编辑保存时自动嵌回 metadata
-    // → 写回钩子读 fcc_edit_source
-    if (!proj.metadataJson.empty()) {
-        std::string sc = fccSidecarPath(path);
-#ifdef _WIN32
-        {
-            // 目录创建(UTF-8 转宽)
-            std::string sidecarDir = sc.substr(0, sc.find_last_of("/\\"));
-            CreateDirectoryW(pdfpaths::pdfWideFromUtf8(sidecarDir).c_str(), nullptr);
-        }
-#endif
-        writeFileBytes(sc, proj.metadataJson);
-    }
+    // (#3036/#15375) 不再写 .fcc_cache sidecar — .fcc 元数据唯一载体=容器
+    // ".fcc.json" 条目(宿主 collectFcpMetadata/loadFcpMetadata 同口径读)
     return true;
 }
 
@@ -1131,7 +1119,7 @@ static bool probeImageSize(const std::string& bytes, int& w, int& h) {
     return false;
 }
 
-// 工程曲线读取(写回用): stack.xml + metadata.json, 零像素解码
+// 工程曲线读取(写回用): stack.xml + ".fcc.json"条目, 零像素解码
 bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
     out.layers.clear();
     out.canvasW = out.canvasH = 0;
@@ -1262,19 +1250,26 @@ bool loadFccProjectCurves(const std::string& path, FccProjectIn& out) {
     if (hasCropped && stackXml.find("fcc_version") == std::string::npos)
         std::reverse(layers.begin(), layers.end());
     out.layers = std::move(layers);
-    readZipStore(bytes, "metadata.json", out.metadataJson);
+    readZipStore(bytes, ".fcc.json", out.metadataJson);   // (#3036) 容器元数据条目
     return true;
 }
 
 // ---------------------------------------------------------------- (#2960) 增量基线合并
-std::string fccSidecarPath(const std::string& projectPath) {
-    std::string dir, fname = projectPath;
-    auto slash = projectPath.find_last_of("/\\");
-    if (slash != std::string::npos) {
-        dir = projectPath.substr(0, slash);
-        fname = projectPath.substr(slash + 1);
-    }
-    return (dir.empty() ? ".fcc_cache" : dir + "/.fcc_cache") + "/" + fname + ".fcc.json";
+// (#3036/#15375) .fcc 元数据唯一载体 = 容器内".fcc.json"条目(旧sidecar废除)。
+// tmp+MoveFileExW 原子替换(与写回基线更新同惯例)。
+static bool replaceFileAtomic(const std::string& tmpPath, const std::string& destPath) {
+#ifdef _WIN32
+    if (MoveFileExW(pdfpaths::pdfWideFromUtf8(tmpPath).c_str(),
+                    pdfpaths::pdfWideFromUtf8(destPath).c_str(),
+                    MOVEFILE_REPLACE_EXISTING) != 0) return true;
+    // 目标被占用等场景: 先删后移(与主工程 writeFcpZipEntries 同兜底)
+    DeleteFileW(pdfpaths::pdfWideFromUtf8(destPath).c_str());
+    return MoveFileExW(pdfpaths::pdfWideFromUtf8(tmpPath).c_str(),
+                       pdfpaths::pdfWideFromUtf8(destPath).c_str(),
+                       MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(tmpPath.c_str(), destPath.c_str()) == 0;
+#endif
 }
 
 // "p:v,p:v" → 有序表(非法条目丢弃; 值内无逗号/引号)
@@ -1312,19 +1307,17 @@ static bool metaGetStrKey(const std::string& json, const char* key, std::string&
     return true;
 }
 
-bool mergeSidecarPageEntry(const std::string& projectPath, const char* key,
+// (#3036/#15375) 工程页基线条目合并: 读容器".fcc.json"条目 → 改页表 →
+// 替换/新建该条目 → tmp+原子替换重打包(无sidecar)。value=nullptr → 删该页条目。
+bool mergeProjectPageEntry(const std::string& projectPath, const char* key,
                            int page, const std::string* value) {
     if (!key || projectPath.empty()) return false;
-    std::string sc = fccSidecarPath(projectPath);
+    std::string bytes;
+    if (!readFileBytes(projectPath, bytes)) return false;
+    std::vector<ZipEntry> entries;
+    if (!readZipStoreAll(bytes, entries)) return false;
     std::string meta;
-    if (!readFileBytes(sc, meta) || meta.empty()) {
-        // sidecar 缺失 → 以工程 ZIP 内 metadata.json 为基(不丢 fcc_edit_source 等键)
-        std::string bytes;
-        if (readFileBytes(projectPath, bytes)) {
-            std::string m;
-            if (readZipStore(bytes, "metadata.json", m)) meta = m;
-        }
-    }
+    readZipStore(bytes, ".fcc.json", meta);
     if (meta.empty()) meta = "{}";
     std::vector<std::pair<int, std::string>> table;
     std::string cur;
@@ -1354,7 +1347,34 @@ bool mergeSidecarPageEntry(const std::string& projectPath, const char* key,
         else
             meta = prefix + "\"" + key + "\":\"" + newVal + "\"}";
     }
-    return writeFileBytes(sc, meta);
+    // 容器".fcc.json"条目替换/新建 → 重打包原子替换(#3036 无sidecar)
+    bool found = false;
+    for (auto& e : entries) {
+        if (e.name != ".fcc.json") continue;
+        e.data = meta;
+        e.crc = crc32Calc(meta.data(), meta.size());
+        found = true;
+        break;
+    }
+    if (!found) {
+        ZipEntry me;
+        me.name = ".fcc.json";
+        me.data = meta;
+        me.crc = crc32Calc(meta.data(), meta.size());
+        entries.push_back(std::move(me));
+    }
+    std::string zip = buildZipStore(entries);
+    std::string tmp = projectPath + ".meta.tmp";
+    if (!writeFileBytes(tmp, zip)) return false;
+    if (!replaceFileAtomic(tmp, projectPath)) {
+#ifdef _WIN32
+        DeleteFileW(pdfpaths::pdfWideFromUtf8(tmp).c_str());
+#else
+        remove(tmp.c_str());
+#endif
+        return false;
+    }
+    return true;
 }
 
 

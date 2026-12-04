@@ -1,12 +1,12 @@
 // pdf_edit_bridge.cpp — v47 编辑桥实现(#2960 懒加载)
 // makeEditProject 后缀协议(sourcePath = "物理路径" + 可选 "#token"):
 //   无后缀 / "#pN"      → extractPdfLazy: **仅**入口页图层对象 + 入口页背景落盘
-//                          工程(.fcc_cache/<stem>.fcc); metadata 仍含全页几何
+// 主工程(.fcc_cache/<stem>.fcc); 容器".fcc.json"条目仍含全页几何
 //                          pdf_pages(供宿主列页行/写回定位)。已存在含多页图层的
 //                          工程(旧全量或增量合并过) → 不重提取, 直返既有路径。
 //   "#pgN"              → extractPdfPageFragment: 该页全部图层对象(不含背景) →
 //                          片段 .fcc_cache/<stem>_pgN.fcc(canvas=主工程画布,
-//                          bottom-up); 该页写回基线并入主工程 sidecar; 幂等缓存。
+//                          bottom-up); 该页写回基线并入主工程容器".fcc.json"条目; 幂等缓存。
 //   "#thN[:maxDim]"     → 单页缩略图 PNG(.fcc_cache/<stem>_pN_th<maxDim>.png)。
 //   "#bg<N>"/"#bgnt<N>"/"#bgrm<N>:<csv>" → 惰性背景 PNG(#2952 语义不变)。
 //   "#bs<N>:<keepCsv>[@M]" → (#2966) 分层stratum PNG: 只渲染该页顶层对象序∈
@@ -42,9 +42,9 @@ namespace pdfbridge {
 // (#2971) 大锁 s_bridgeMutex 废除: 仅剩 setCurrentPage/currentPage 的
 // s_curPage 小临界区(下方独立锁); makeEditProject 各分支(#bs/#bg/#pgN/#thN/
 // 主工程)并发安全 — 渲染经 pdfengine worker 池, 落盘各写独立路径,
-// sidecar 并发写由 s_sidecarMutex 串行, 同 key 并发请求由 singleflight 去重。
+// 容器元数据并发写由 s_sidecarMutex 串行, 同 key 并发请求由 singleflight 去重。
 static std::mutex s_bridgeMutex;
-static std::mutex s_sidecarMutex;   // (#2971) 主工程 sidecar 读改写串行(#pgN 并发)
+static std::mutex s_sidecarMutex;   // (#2971/#3036) 主工程容器".fcc.json"条目读改写串行(#pgN 并发)
 static int s_curPage = 0;
 
 // (#2971) singleflight: 并发同 key 请求去重(先到者执行 fn, 后到者等结果拿同
@@ -170,7 +170,7 @@ static bool metaRevCurrent(const std::string& meta) {
     return atoi(meta.c_str() + colon + 1) == pdftxt::kExtractRev;
 }
 
-// (#2995) .fcc 内 metadata.json 提取代际校验(STORED ZIP 条目读: pdffcc::readZipStore)
+// (#2995/#3036) .fcc 内".fcc.json"条目提取代际校验(STORED ZIP 条目读: pdffcc::readZipStore)
 static bool fccRevCurrent(const std::filesystem::path& fcc) {
     std::string bytes;
     {
@@ -186,7 +186,7 @@ static bool fccRevCurrent(const std::filesystem::path& fcc) {
         fclose(f);
     }
     std::string meta;
-    if (!pdffcc::readZipStore(bytes, "metadata.json", meta)) return false;
+    if (!pdffcc::readZipStore(bytes, ".fcc.json", meta)) return false;
     return metaRevCurrent(meta);
 }
 
@@ -413,10 +413,10 @@ static const char* serveStratum(const std::string& realPath, int page,
 }
 
 // (#2960) "#pgN": 增量提取该页图层对象 → 片段 .fcc(画布=主工程画布),
-// 并把该页写回基线并入主工程 sidecar(宿主保存时原样嵌入 metadata.json)。
-// 幂等: 片段存在且不早于 PDF mtime → 直返(不重复解析; sidecar 已含基线)。
+// 并把该页写回基线并入主工程容器".fcc.json"条目(宿主保存时原样嵌入)。
+// 幂等: 片段存在且不早于 PDF mtime → 直返(不重复解析; 容器已含基线)。
 // (#2971) 提取经 pdfengine(Clean 复用常驻 doc) + singleflight 同请求去重 +
-// sidecar 读改写串行(多页 #pgN 并发) + 磁盘缓存计数上报。
+// 容器读改写串行(多页 #pgN 并发) + 磁盘缓存计数上报。
 static const char* servePageFragment(const std::string& realPath, int page) {
     if (realPath.empty() || page < 0) return nullptr;
     std::filesystem::path src = pdfpaths::pdfFsPathFromUtf8(realPath);
@@ -447,7 +447,7 @@ static const char* servePageFragment(const std::string& realPath, int page) {
         pdfengine::statAddDiskCache(false);
         // 画布基准 = 主工程画布(宿主逐层铺到同一画布, 尺寸不一致会错位);
         // 主工程未建 → 该页自身画布(#pgN 通常在进编辑后请求, 此路径为兜底)
-        // canvas 读与 sidecar 写各自短临界区(sidecar 锁), 重提取在锁外并行
+        // canvas 读与容器元数据写各自短临界区(元数据锁), 重提取在锁外并行
         int canvasW = 0, canvasH = 0;
         {
             std::lock_guard<std::mutex> lk(s_sidecarMutex);
@@ -487,19 +487,19 @@ static const char* servePageFragment(const std::string& realPath, int page) {
             return {};
         }
 
-        // 该页基线并入主工程 sidecar(写回未编辑判定/对象捕获依据; obj/img 恒有
-        // 条目, text 无 run → 删除该页条目); sidecar 读改写锁内串行(#pgN 并发)
+        // 该页基线并入主工程容器".fcc.json"条目(写回未编辑判定/对象捕获依据;
+        // obj/img 恒有条目, text 无 run → 删除该页条目); 容器读改写锁内串行(#pgN 并发)
         {
             std::lock_guard<std::mutex> lk(s_sidecarMutex);
             if (std::filesystem::exists(projMain)) {
                 const std::string psig = pdffcc::sigToHex(base.pageSig);
-                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_page_sigs", page, &psig);
-                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_obj_sigs", page, &base.objSigs);
-                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_img_sigs", page, &base.imgSigs);
-                pdffcc::mergeSidecarPageEntry(projMainU8, "pdf_text_sigs", page,
+                pdffcc::mergeProjectPageEntry(projMainU8, "pdf_page_sigs", page, &psig);
+                pdffcc::mergeProjectPageEntry(projMainU8, "pdf_obj_sigs", page, &base.objSigs);
+                pdffcc::mergeProjectPageEntry(projMainU8, "pdf_img_sigs", page, &base.imgSigs);
+                pdffcc::mergeProjectPageEntry(projMainU8, "pdf_text_sigs", page,
                                               base.textSigs.empty() ? nullptr : &base.textSigs);
             } else {
-                fprintf(stderr, "[pdf-bridge] #pg%d 主工程未建(基线未并入 sidecar): %s\n",
+                fprintf(stderr, "[pdf-bridge] #pg%d 主工程未建(基线未并入容器): %s\n",
                         page, projMainU8.c_str());
             }
         }
@@ -552,7 +552,7 @@ static const char* serveThumbnail(const std::string& realPath, int page, int max
 
 const char* makeEditProject(const char* sourcePath) {
     if (!sourcePath || !*sourcePath) return nullptr;
-    // (#2971) 大锁废除: 各分支并发安全(engine 渲染/singleflight 去重/sidecar
+    // (#2971) 大锁废除: 各分支并发安全(engine 渲染/singleflight 去重/容器元数据
     // 短锁); s_projectBuf 为 thread_local(宿主多线程并发调用安全)
     s_projectBuf[0] = '\0';
 

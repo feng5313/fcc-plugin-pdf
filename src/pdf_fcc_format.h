@@ -98,11 +98,11 @@ struct FccLayer {
 struct FccProject {
     int canvasW = 0, canvasH = 0;
     std::vector<FccLayer> layers;       // 底→顶(fcc 图层顺序)
-    std::string metadataJson;           // metadata.json 条目内容(JSON 对象串)
+    std::string metadataJson;           // ".fcc.json"条目内容(JSON 对象串)
 };
 
-// .fcc 工程落盘(STORED ZIP: mimetype→data/layerN.png→stack.xml→metadata.json)
-// 成功后同目录写 sidecar "<工程名>.fcc.json"(主工程保存时自动嵌入 metadata)
+// .fcc 工程落盘(STORED ZIP: mimetype→data/layerN.png→stack.xml→".fcc.json")
+// (#3036/#15375) 元数据唯一载体=容器".fcc.json"条目(不再写 .fcc_cache sidecar)
 bool saveFccProject(const std::string& path, const FccProject& proj);
 
 // 工程读取(写回用): 解析 stack.xml 曲线/图层/元数据; 像素条目按需解码(不预解)
@@ -132,15 +132,12 @@ struct FccProjectIn {
 bool loadFccProjectCurves(const std::string& path, FccProjectIn& out);
 
 // ---------------------------------------------------------------- (#2960) 增量基线合并
-// 工程 sidecar 路径({dir}/.fcc_cache/{含扩展文件名}.fcc.json; saveFccProject 同口径,
-// 宿主保存时 collectFcpMetadata 原样读它并嵌入 metadata.json)
-std::string fccSidecarPath(const std::string& projectPath);
-
-// sidecar metadata "页键表"合并(key=pdf_page_sigs/pdf_obj_sigs/pdf_img_sigs/
+// (#3036/#15375) .fcc 元数据唯一载体 = 容器内".fcc.json"条目(旧 sidecar/.fcc_cache 废除)
+// 工程页基线 "页键表"合并(key=pdf_page_sigs/pdf_obj_sigs/pdf_img_sigs/
 // pdf_text_sigs; value="p:v" 单页条目)。同页旧条目被替换, 其余页条目保留;
-// value=nullptr → 删除该页条目。sidecar 缺失 → 以工程 ZIP 内 metadata.json 为基。
+// value=nullptr → 删除该页条目。容器缺".fcc.json"条目 → 以空对象为基。
 // 值串只含 hex/分号/数字(无 JSON 转义), 与写回侧解析同口径。
-bool mergeSidecarPageEntry(const std::string& projectPath, const char* key,
+bool mergeProjectPageEntry(const std::string& projectPath, const char* key,
                            int page, const std::string* value);
 
 // ---------------------------------------------------------------- (#2944) 页签名(写回基线)

@@ -2,8 +2,8 @@
 // objects 模式(#2968 分段配对): 页签名跳过未编辑页 + curve 层按 fcc_objsegs 段切子集
 //   hash 与页侧对象 hash 配对(未编辑段原地保留 z 完美 / 被改段·隐藏层·增删曲线层
 //   的对象删原重建于末尾) + 图像对象逐层配对重建 + 文本对象按框判定 →
-//   GenerateContent → SaveAsCopy 临时文件 → 原子替换 → 基线更新(.fcc metadata +
-//   sidecar) → 幂等
+//   GenerateContent → SaveAsCopy 临时文件 → 原子替换 → 基线更新(.fcc 容器
+//   ".fcc.json"条目重打包) → 幂等
 // annot 模式: 内容不动 → R:→SQUARE/其余→INK 批注叠加
 #include "pdf_writeback.h"
 #include "pdf_vector_extract.h"
@@ -487,9 +487,8 @@ static bool decodeLayerPixels(std::string& zipCache, const std::string& fccPath,
     return false;
 }
 
-// (#2944) 写回后基线更新: .fcc zip 内 metadata.json 条目替换重打包(原子替换)
-// + sidecar 同步({fccDir}/.fcc_cache/{名}.fcc.json — 镜像 saveFccProject 路径,
-// 宿主下次保存工程自动嵌回 metadata → 基线在宿主重存后仍存活)
+// (#2944/#3036) 写回后基线更新: .fcc zip 内".fcc.json"条目替换重打包(原子替换)。
+// 元数据唯一载体=容器条目(不再写 .fcc_cache sidecar; 宿主保存时同口径读写)
 static bool updateBaselines(const std::string& fccPath, const std::string& metaJson,
                             const std::map<int, uint64_t>& newSigs,
                             const std::map<int, std::set<uint64_t>>& newObjs,
@@ -514,17 +513,17 @@ static bool updateBaselines(const std::string& fccPath, const std::string& metaJ
     if (!pdffcc::readZipStoreAll(std::string(raw.begin(), raw.end()), entries)) return false;
     bool found = false;
     for (auto& e : entries) {
-        if (e.name != "metadata.json") continue;
+        if (e.name != ".fcc.json") continue;
         e.data = meta;
         e.crc = pdffcc::crc32Calc(meta.data(), meta.size());
         found = true;
         break;
     }
     if (!found) {
-        // (#15332) 原生工程可无 metadata.json 条目(宿主普通工程) → 新建 STORED
+        // (#15332) 原生工程可无".fcc.json"条目(宿主普通工程) → 新建 STORED
         // 条目(尾部, 同主工程条目序惯例); 无条目注入失败 → 二次导出无法幂等
         pdffcc::ZipEntry me;
-        me.name = "metadata.json";
+        me.name = ".fcc.json";
         me.data = meta;
         me.crc = pdffcc::crc32Calc(meta.data(), meta.size());
         entries.push_back(std::move(me));
@@ -543,24 +542,6 @@ static bool updateBaselines(const std::string& fccPath, const std::string& metaJ
         if (wn != zip.size()) { remove(tmp.c_str()); return false; }
     }
     if (!replaceFile(tmp, fccPath)) { remove(tmp.c_str()); return false; }
-    std::string dir, fname = fccPath;
-    auto slash = fccPath.find_last_of("/\\");
-    if (slash != std::string::npos) { dir = fccPath.substr(0, slash); fname = fccPath.substr(slash + 1); }
-    std::string sidecarDir = (dir.empty() ? ".fcc_cache" : dir + "/.fcc_cache");
-#ifdef _WIN32
-    std::wstring ws = toWide(sidecarDir);
-    if (!ws.empty()) CreateDirectoryW(ws.c_str(), nullptr);   // 已存在无害
-#endif
-    std::string sidecar = sidecarDir + "/" + fname + ".fcc.json";
-#ifdef _WIN32
-    FILE* sf = _wfopen(toWide(sidecar).c_str(), L"wb");
-#else
-    FILE* sf = fopen(sidecar.c_str(), "wb");
-#endif
-    if (sf) {
-        fwrite(meta.data(), 1, meta.size(), sf);
-        fclose(sf);
-    }
     return true;
 }
 
@@ -1198,7 +1179,7 @@ bool writebackFccToPdf(const std::string& fccPath,
                 remove(tmpPath.c_str());
                 break;
             }
-            // (#2944) 基线更新(.fcc metadata 条目重打包 + sidecar 同步)
+            // (#2944/#3036) 基线更新(.fcc 容器".fcc.json"条目重打包)
             // → 幂等: 下次未编辑保存 = 0 页重写, 文件字节不动
             // (#15332/#3013 父定案) 原生工程=导出快照语义: 不注入 fcc_edit_source
             // /基线(工程不绑定目标, 每次另存按工程整份重建覆盖), .fcc 保持宿主原样

@@ -8,7 +8,7 @@
 //       重建][未捕获对象原样保留][矢量曲线重建] → GenerateContent
 //       (未捕获的文字/图像/含杂FORM 原样保留, z 序还原提取时分槽);
 //     · (#14960) 插入的新页(page>=源页数): FPDFPage_New 在锚点页之前插入。
-//     写回后更新工程基线(.fcc metadata + sidecar 的 pdf_page_sigs/pdf_obj_sigs)
+//     写回后更新工程基线(.fcc 容器".fcc.json"条目的 pdf_page_sigs/pdf_obj_sigs)
 //     → 幂等: 未再编辑的下一次保存 0 页重写、文件不动。
 //   annot(标记批注): 原 PDF 内容不动(叠加语义) → 曲线 → PDF 批注
 //                    (R:矩形→SQUARE/其余→INK 墨迹) → 保存

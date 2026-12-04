@@ -60,7 +60,7 @@ bool extractAllPagesTexts(const std::string& pdfPath, std::vector<PageText>& out
 TextBox runToTextBox(const ExtractedRun& r, double wPt, double hPt, double dpi);
 
 // (#2995) 提取产物代际: 提取算法变更时递增(防磁盘缓存陈旧)。提取产物
-// metadata.json 写入 "pdf_extract_rev"; 缓存命中须等于本常量, 否则重提取覆盖。
+// 容器".fcc.json"条目写入 "pdf_extract_rev"; 缓存命中须等于本常量, 否则重提取覆盖。
 // (#2983-R6) 3 = 图层 z 序不相交重排合并(层分组结构变化, 旧产物层数/分组过时)
 // (#2983-R12) 4 = 有效字号口径修正(Tf×Tm缩放): fontSizePx/runQuantHash 变化,
 // 旧产物 fontSizePx 偏大(矩阵缩放字体)须失效重提取

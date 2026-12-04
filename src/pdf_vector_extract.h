@@ -96,7 +96,7 @@ bool extractPdfLazy(const std::string& pdfPath, int entryPage,
 // 画布基准 = canvasW/canvasH(工程画布; <=0 → 该页自身画布), 图像摆放按该基准换算
 // (与全页提取同口径 → 页签名与写回侧重算逐位一致)。层名带 "P{n+1} "前缀, 层栈按
 // objIndex 升序逐对象一层(#2967)。
-// outBase = 该页写回基线(由 bridge 并入主工程 sidecar)。
+// outBase = 该页写回基线(由 bridge 并入主工程容器".fcc.json"条目)。
 // 该页无可提取对象 → 仍 true, layers 为空(合法空片段; 背景由 #bgN 出图)。
 bool extractPdfPageFragment(const std::string& pdfPath, int page,
                             int canvasW, int canvasH,

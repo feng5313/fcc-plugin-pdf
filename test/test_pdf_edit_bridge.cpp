@@ -441,19 +441,22 @@ int main() {
                    metaVal(fin.metadataJson, "pdf_img_sigs").size(),
                    metaVal(fin.metadataJson, "pdf_text_sigs").size());
 
-            // 3) sidecar 基线合并(宿主保存时 collectFcpMetadata 原样嵌入 metadata.json)
-            std::string sc = pdffcc::fccSidecarPath(projL);
-            auto scBytes = readBytesLocal(sc);
-            std::string scJson(scBytes.begin(), scBytes.end());
-            CHECK(!scJson.empty(), "#2960 sidecar readable");
+            // 3) 容器条目基线合并(#3036: 元数据唯一载体=工程内".fcc.json"条目)
+            std::string scJson;
+            {
+                auto pzv = readBytesLocal(projL);
+                std::string pz(pzv.begin(), pzv.end());
+                CHECK(pdffcc::readZipStore(pz, ".fcc.json", scJson),
+                      "#2960 container meta entry readable");
+            }
             CHECK(metaVal(scJson, "pdf_page_sigs").find("1:") != std::string::npos,
-                  "#2960 sidecar merged page-1 page sig");
+                  "#2960 container merged page-1 page sig");
             CHECK(metaVal(scJson, "pdf_obj_sigs").find("1:") != std::string::npos,
-                  "#2960 sidecar merged page-1 obj baseline");
+                  "#2960 container merged page-1 obj baseline");
             CHECK(scJson.find("\"pdf_all_pages\"") != std::string::npos &&
                   scJson.find("\"fcc_edit_source\"") != std::string::npos &&
                   scJson.find("\"pdf_pages\"") != std::string::npos,
-                  "#2960 sidecar keeps full-project keys(合并非覆盖)");
+                  "#2960 container keeps full-project keys(合并非覆盖)");
 
             // 4) 幂等: 同页重复请求命中缓存(不重解析 → 文件 mtime 不变)
             {
