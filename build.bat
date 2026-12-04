@@ -7,6 +7,8 @@ rem   build.bat test       build plugin + all standalone test exes
 rem                        (configures with -DFCC_BUILD_TESTS=ON)
 rem   build.bat <tgt> ...  build the named cmake target(s), tests ON
 rem Output: build\plugins\fcc_pdf_plugin.dll + pdfium.dll + LICENSE-pdfium.txt
+rem Release: after build OK, fresh dll is auto-copied to repo root
+rem   fcc_pdf_plugin.dll (market download source; commit+push to publish, see README)
 rem Version: auto-incremented every build (build\plugin_build_version.txt,
 rem   major.minor.build, build 3-digit zero-padded; see CMakeLists.txt)
 rem Test in fcc: Settings - Extensions tab - [Add Local Extension]
@@ -57,5 +59,14 @@ echo.
 echo build OK: build\plugins\fcc_pdf_plugin.dll
 echo test exes ^(if built^): build\Release\fcc_pdf_*_test.exe  ^| run temp\run_all_tests.cmd
 echo test: run fcc, Settings - Extensions - [Add Local Extension], pick build\plugins, restart fcc
+
+rem ---- release sync: publish slot is the repo-root dll (market download source) ----
+if exist build\plugins\fcc_pdf_plugin.dll (
+    copy /y build\plugins\fcc_pdf_plugin.dll fcc_pdf_plugin.dll
+    if errorlevel 1 exit /b 1
+    echo release dll synced to repo root -- commit+push to publish
+) else (
+    echo [!] build\plugins\fcc_pdf_plugin.dll not found, sync skipped
+)
 endlocal
 exit /b 0
